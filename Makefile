@@ -11,15 +11,16 @@ FRONT = src/front/base.c src/front/lexer.c src/front/parser.c src/front/fmt.c sr
 TARGET = src/wasm.c
 SRC = src/main.c $(FRONT) $(TARGET)
 FRONT_TOOL = test/fronttool.c $(filter-out src/front/front.c src/front/lower.c,$(FRONT))
-CHECK_TOOL = test/checktool.c $(FRONT) src/front/tdec.c src/front/tkeygen.c $(TARGET) build/domain.c
+CHECK_TOOL = test/checktool.c $(FRONT) src/front/tdec.c src/front/tkeygen.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c $(TARGET) build/domain.c
 SQUASH_TOOL = test/squashtool.c src/front/squash.c src/front/tdec.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c
-MPC_TOOL = test/mpctool.c src/front/tkeygen.c src/front/squash.c src/front/tdec.c src/front/fhe.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c
+MPC_TOOL = test/mpctool.c src/front/tkeygen.c src/front/squash.c src/front/tdec.c src/front/fhe.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c src/front/ed25519.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c
 ZK_TOOL = test/zktool.c src/front/zk.c src/front/zkread.c src/front/squash.c src/front/tdec.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c src/front/poseidon2.c src/front/tkeygen.c src/front/fhe.c
 LIG_TOOL = test/ligtool.c src/front/fr.c src/front/ntt.c src/front/merkle.c src/front/lig.c src/front/ed25519.c $(filter-out test/zktool.c,$(ZK_TOOL))
 LIG_ZK = $(ZK_TOOL) src/front/fr.c src/front/ntt.c src/front/merkle.c src/front/lig.c
+MPC_MAL_TOOL = test/mpcmaltool.c src/front/mpczk.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c src/front/ed25519.c $(filter-out test/zktool.c,$(LIG_ZK))
 HEADERS = $(wildcard src/*.h src/front/*.h)
 
-.PHONY: build check check-clang check-lig check-node check-squash check-mpc clean lig-fixture
+.PHONY: build check check-clang check-lig check-node check-squash check-mpc check-mpc-mal clean lig-fixture
 
 build: build/langc build/fronttool
 
@@ -59,6 +60,11 @@ build/ligzk: $(LIG_ZK) $(HEADERS) test/wkframe.h test/nodetr.h Makefile
 	mkdir -p build
 	$(CC) $(CFLAGS) $(CC_O2) -DZK_LIG -o build/ligzk $(LIG_ZK)
 
+# The S8b malicious-security MPC attack matrix + S7 Ligero ZK proof hooks (U4, Q-S8b-7), cc -O2.
+build/mpcmaltool: $(MPC_MAL_TOOL) $(HEADERS) Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) $(CC_O2) -o build/mpcmaltool $(MPC_MAL_TOOL)
+
 check-clang: build/domain.c
 	$(CC) $(CLANG_FLAGS) $(SRC) build/domain.c
 	$(CC) $(CLANG_FLAGS) $(FRONT_TOOL)
@@ -68,6 +74,7 @@ check-clang: build/domain.c
 	$(CC) $(CLANG_FLAGS) $(ZK_TOOL)
 	$(CC) $(CLANG_FLAGS) $(LIG_TOOL)
 	$(CC) $(CLANG_FLAGS) -DZK_LIG $(LIG_ZK)
+	$(CC) $(CLANG_FLAGS) $(MPC_MAL_TOOL)
 
 # The client Wasm module (S7 U7, D152): the words source of the zktool client rows.
 build/tfhe-client.wasm: build/checktool
@@ -127,6 +134,10 @@ check-squash: build/squashtool
 # The MPC key set rows (the 5 parties make all the keys, cc -O2): not in check (Q-S6-17).
 check-mpc: build/mpctool
 	build/mpctool
+
+# The S8b malicious-security MPC attack matrix + S7 Ligero ZK hooks (cc -O2): not in check (Q-S8b-7).
+check-mpc-mal: build/mpcmaltool
+	build/mpcmaltool
 
 clean:
 	rm -rf build

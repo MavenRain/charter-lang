@@ -2,8 +2,11 @@
  * FROST(Ed25519, SHA-512) requires (RFC 9591 6.1, docs/PLAN.md 11 Q-C1 (a)),
  * in the TweetNaCl shape: a field element is 16 limbs of 16 bits over
  * p = 2^255 - 19, a point has extended coordinates (X : Y : Z : T). The code
- * is variable time: verify reads public values only. Signing, nonces,
- * aggregation and DKG are out of scope (S8 or Q-C5). */
+ * is variable time. Verify reads public values only. The RFC 8032 signer
+ * (S8b U1, Q-S8b-2) is a functional and protocol reference: its time and
+ * memory access depend on the seed, so it is NOT hardened against local
+ * timing side channels. FROST nonces, aggregation and DKG are out of scope
+ * (S8 or Q-C5). */
 #ifndef LANG_ED25519_H
 #define LANG_ED25519_H
 #include <stddef.h>
@@ -34,6 +37,22 @@ uint64_t ed25519_order_byte(unsigned k);
  * component under the cofactored equation. MSG can be NULL when N is 0. */
 int ed25519_verify(const uint8_t pk[ED25519_KEY_BYTES], const uint8_t *msg, size_t n,
                    const uint8_t sig[ED25519_SIG_BYTES]);
+
+/* RFC 8032 5.1.5: h = SHA-512(SEED), a = h[0..31] with h[0] &= 248,
+ * h[31] &= 127, h[31] |= 64, and PK = the encoding of [a]B. Variable time. */
+void ed25519_keypair(uint8_t pk[ED25519_KEY_BYTES], const uint8_t seed[ED25519_KEY_BYTES]);
+
+/* RFC 8032 5.1.6 sign of the N bytes of MSG with the 32-byte SEED and its
+ * public key PK (from ed25519_keypair): the clamped a and the prefix
+ * h[32..63] of h = SHA-512(SEED), r = SHA-512(prefix || MSG) mod L,
+ * R = [r]B, k = SHA-512(R || PK || MSG) mod L, S = (r + k a) mod L and
+ * SIG = R || S. MSG can be NULL when N is 0. Variable time. */
+void ed25519_sign(uint8_t sig[ED25519_SIG_BYTES], const uint8_t seed[ED25519_KEY_BYTES],
+                  const uint8_t pk[ED25519_KEY_BYTES], const uint8_t *msg, size_t n);
+
+/* 1 when PK decodes (RFC 8032 5.1.3) and [8]PK is not the identity: the key
+ * test that ed25519_verify applies, for a roster check. */
+int ed25519_key_ok(const uint8_t pk[ED25519_KEY_BYTES]);
 
 /* Writes the encoding of [S]B. */
 void ed25519_base_mul(uint8_t out[ED25519_KEY_BYTES], const uint8_t s[ED25519_SCALAR_BYTES]);

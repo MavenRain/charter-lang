@@ -3,6 +3,9 @@
 #include <string.h>
 
 #include "front/ed25519.h"
+#include "front/mpcbcast.h"
+#include "front/mpcfault.h"
+#include "front/mpctrans.h"
 #include "front/poseidon2.h"
 #include "front/sha512.h"
 #include "front/squash.h"
@@ -771,6 +774,949 @@ static int ed25519_regressions(void) {
     puts("FAIL ed25519 reduce of L + 5");
     ok = 0;
   }
+  return ok;
+}
+
+/* The seeds of RFC 8032 7.1 TEST 1 to 3 (the SECRET KEY rows). */
+static const char *const ed25519_seeds[3] = {
+  "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+  "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"};
+
+/* The RFC 8032 signer (S8b U1, Q-S8b-2), TEST 1 to 3: ed25519_keypair gives
+ * the published key and ed25519_sign the published signature byte for byte
+ * (TEST 1 with MSG NULL), the signature verifies, and a flipped bit in the
+ * key, the message or the signature fails. ed25519_key_ok takes the keys and
+ * refuses the identity (small order) and y = p (not canonical). */
+static int ed25519_sign_regressions(void) {
+  uint8_t seed[32], pk[32], want_pk[32], msg[2], sig[64], want_sig[64], bad[64], badk[32];
+  static const uint8_t identity[32] = {1};
+  uint8_t y_is_p[32];
+  int ok = 1;
+  unsigned c;
+  for (c = 0; c < 3; c++) {
+    if (!vector_bytes(seed, ed25519_seeds[c], 32) || !vector_bytes(want_pk, ed25519_keys[c], 32) ||
+        !vector_bytes(msg, ed25519_msgs[c], ed25519_lens[c]) || !vector_bytes(want_sig, ed25519_sigs[c], 64)) {
+      printf("FAIL ed25519 sign TEST %u vector text\n", c + 1);
+      ok = 0;
+      continue;
+    }
+    ed25519_keypair(pk, seed);
+    ed25519_sign(sig, seed, pk, ed25519_lens[c] == 0 ? NULL : msg, ed25519_lens[c]);
+    if (memcmp(pk, want_pk, 32) != 0 || memcmp(sig, want_sig, 64) != 0 || !ed25519_key_ok(pk) ||
+        ed25519_verify(pk, msg, ed25519_lens[c], sig) != 1) {
+      printf("FAIL ed25519 sign TEST %u key, signature or verify\n", c + 1);
+      ok = 0;
+      continue;
+    }
+    if (c == 2) {
+      memcpy(badk, pk, 32);
+      badk[13] ^= 1u;
+      memcpy(bad, sig, 64);
+      bad[42] ^= 1u;
+      if (ed25519_verify(badk, msg, ed25519_lens[c], sig) || ed25519_verify(pk, msg, ed25519_lens[c], bad)) {
+        printf("FAIL ed25519 sign TEST %u flipped key or signature verifies\n", c + 1);
+        ok = 0;
+      }
+      msg[ed25519_lens[c] - 1] ^= 0x80u;
+      if (ed25519_verify(pk, msg, ed25519_lens[c], sig)) {
+        printf("FAIL ed25519 sign TEST %u flipped message verifies\n", c + 1);
+        ok = 0;
+      }
+    }
+  }
+  memset(y_is_p, 0xff, 32);
+  y_is_p[0] = 0xed;
+  y_is_p[31] = 0x7f;
+  if (ed25519_key_ok(identity) || ed25519_key_ok(y_is_p)) {
+    puts("FAIL ed25519 key_ok takes the identity or y = p");
+    ok = 0;
+  }
+  return ok;
+}
+
+static int mpc_expect(const char *row, MpcErr got, MpcErr want) {
+  if (got == want)
+    return 1;
+  printf("FAIL mpctrans %s: got %d, want %d\n", row, (int)got, (int)want);
+  return 0;
+}
+
+/* Rosters A (session 0xa0.., epoch 1), B (session 0xb0.., epoch 1) and C
+ * (session 0xa0.., epoch 2) over the same 5 keys; the parties of A on the
+ * bus, party 1 of B and party 1 of C off it. Static: 7 party states. */
+static MpcPartyNet mpc_a[TSHARE_PARTIES], mpc_b1, mpc_c1;
+static MpcBus mpc_bus;
+
+static void mpc_roster(MpcRoster *r, uint8_t session0, uint64_t epoch, const uint8_t seeds[TSHARE_PARTIES][32]) {
+  unsigned i;
+  memset(r, 0, sizeof *r);
+  for (i = 0; i < MPC_SESSION_BYTES; i++)
+    r->session_id[i] = (uint8_t)(session0 + i);
+  r->epoch = epoch;
+  r->n = TSHARE_PARTIES;
+  r->t = TSHARE_THRESHOLD;
+  for (i = 0; i < TSHARE_PARTIES; i++)
+    ed25519_keypair(r->pk[i], seeds[i]);
+}
+
+/* The authenticated transport (S8b U1, Q-S8b-1): the roster and party
+ * checks; an honest round of 1 broadcast and 1 point-to-point message lands
+ * each message in the intended inboxes only; then each refusal row checks
+ * its exact MpcErr code. */
+static int mpctrans_regressions(void) {
+  uint8_t seeds[TSHARE_PARTIES][32];
+  static const uint8_t bcast[2] = {'b', 1};
+  static const uint8_t p2p[2] = {'p', 2};
+  static const uint8_t hello[5] = {'h', 'e', 'l', 'l', 'o'};
+  MpcPartyNet *party[TSHARE_PARTIES];
+  MpcRoster ra, rb, rc, bad;
+  MpcMsg b0, p0, x, y;
+  MpcPartyNet scratch;
+  int ok = 1;
+  unsigned i, j;
+  for (i = 0; i < TSHARE_PARTIES; i++)
+    for (j = 0; j < 32; j++)
+      seeds[i][j] = (uint8_t)(31 * i + 7 * j + 1);
+  mpc_roster(&ra, 0xa0, 1, seeds);
+  rb = ra;
+  for (i = 0; i < MPC_SESSION_BYTES; i++)
+    rb.session_id[i] = (uint8_t)(0xb0 + i);
+  rc = ra;
+  rc.epoch = 2;
+  ok &= mpc_expect("roster", mpctrans_roster_check(&ra), MPC_OK);
+  bad = ra;
+  memcpy(bad.pk[3], bad.pk[1], 32);
+  ok &= mpc_expect("roster duplicate key", mpctrans_roster_check(&bad), MPC_ERR_NO_KEY);
+  bad = ra;
+  memset(bad.pk[4], 0, 32);
+  bad.pk[4][0] = 1;
+  ok &= mpc_expect("roster small-order key", mpctrans_roster_check(&bad), MPC_ERR_NO_KEY);
+  bad = ra;
+  bad.n = 4;
+  ok &= mpc_expect("roster n = 4", mpctrans_roster_check(&bad), MPC_ERR_BAD_PARTY);
+  ok &= mpc_expect("init id 0", mpctrans_party_init(&scratch, &ra, 0, seeds[0]), MPC_ERR_BAD_PARTY);
+  ok &= mpc_expect("init id 6", mpctrans_party_init(&scratch, &ra, 6, seeds[0]), MPC_ERR_BAD_PARTY);
+  ok &= mpc_expect("init seed of party 2 as party 1", mpctrans_party_init(&scratch, &ra, 1, seeds[1]),
+                   MPC_ERR_NO_KEY);
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= mpc_expect("init", mpctrans_party_init(&mpc_a[i], &ra, i + 1, seeds[i]), MPC_OK);
+    party[i] = &mpc_a[i];
+  }
+  ok &= mpc_expect("init B", mpctrans_party_init(&mpc_b1, &rb, 1, seeds[0]), MPC_OK);
+  ok &= mpc_expect("init C", mpctrans_party_init(&mpc_c1, &rc, 1, seeds[0]), MPC_OK);
+  if (!ok)
+    return 0;
+  mpcbus_init(&mpc_bus, party);
+
+  /* Honest round 1: 1 broadcast from party 1 (kind 1), 1 point-to-point 2 -> 3 (kind 2). */
+  ok &= mpc_expect("send broadcast", mpctrans_send(&mpc_a[0], &b0, 1, 1, 0, bcast, 2), MPC_OK);
+  ok &= mpc_expect("post broadcast", mpcbus_post(&mpc_bus, &b0), MPC_OK);
+  ok &= mpc_expect("send p2p", mpctrans_send(&mpc_a[1], &p0, 1, 2, 3, p2p, 2), MPC_OK);
+  ok &= mpc_expect("post p2p", mpcbus_post(&mpc_bus, &p0), MPC_OK);
+  if (mpcbus_flush(&mpc_bus) != 0) {
+    puts("FAIL mpctrans honest round refused");
+    ok = 0;
+  }
+  if (mpc_a[0].inbox_count != 0) {
+    puts("FAIL mpctrans honest inbox of party 1");
+    ok = 0;
+  }
+  for (i = 1; i < TSHARE_PARTIES; i++) {
+    const MpcPartyNet *p = &mpc_a[i];
+    unsigned want = i == 2 ? 2u : 1u;
+    int good = p->inbox_count == want && p->inbox[0].hdr.sender == 1 && p->inbox[0].hdr.receiver == 0 &&
+               p->inbox[0].hdr.kind == 1 && memcmp(p->inbox[0].body, bcast, 2) == 0;
+    if (i == 2)
+      good = good && p->inbox[1].hdr.sender == 2 && p->inbox[1].hdr.receiver == 3 && p->inbox[1].hdr.kind == 2 &&
+             memcmp(p->inbox[1].body, p2p, 2) == 0 && mpctrans_verify(&ra, &p->inbox[1]) == MPC_OK;
+    if (!good) {
+      printf("FAIL mpctrans honest inbox of party %u\n", i + 1);
+      ok = 0;
+    }
+  }
+
+  /* Refusals on p0 (party 2 to party 3, already accepted in party 3's inbox) and fresh messages. */
+  ok &= mpc_expect("bad signature", mpcbus_deliver(&mpc_bus, &p0, 3, MPC_ATTACK_SIG), MPC_ERR_BAD_SIG);
+  ok &= mpc_expect("tampered header", mpcbus_deliver(&mpc_bus, &p0, 3, MPC_ATTACK_HEADER), MPC_ERR_BAD_SIG);
+  ok &= mpc_expect("tampered body", mpcbus_deliver(&mpc_bus, &p0, 3, MPC_ATTACK_BODY), MPC_ERR_BAD_BODY_HASH);
+  ok &= mpc_expect("wrong receiver", mpcbus_deliver(&mpc_bus, &p0, 4, MPC_ATTACK_NONE), MPC_ERR_RECEIVER);
+  ok &= mpc_expect("duplicate replay", mpcbus_deliver(&mpc_bus, &p0, 3, MPC_ATTACK_NONE), MPC_ERR_REPLAY);
+  ok &= mpc_expect("forged sender", mpcbus_deliver(&mpc_bus, &p0, 3, MPC_ATTACK_FORGE_SENDER), MPC_ERR_BAD_SIG);
+  ok &= mpc_expect("send B", mpctrans_send(&mpc_b1, &x, 1, 3, 2, hello, 5), MPC_OK);
+  ok &= mpc_expect("cross-session replay", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_NONE), MPC_ERR_SESSION);
+  ok &= mpc_expect("cross-session rewritten", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_SESSION), MPC_ERR_BAD_SIG);
+  ok &= mpc_expect("send C", mpctrans_send(&mpc_c1, &x, 1, 3, 2, hello, 5), MPC_OK);
+  ok &= mpc_expect("cross-epoch replay", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_NONE), MPC_ERR_EPOCH);
+  ok &= mpc_expect("cross-epoch rewritten", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_EPOCH), MPC_ERR_BAD_SIG);
+  ok &= mpc_expect("send x", mpctrans_send(&mpc_a[0], &x, 1, 4, 2, hello, 5), MPC_OK);
+  ok &= mpc_expect("send y", mpctrans_send(&mpc_a[0], &y, 1, 4, 2, hello, 5), MPC_OK);
+  ok &= mpc_expect("drop", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_DROP), MPC_OK);
+  ok &= mpc_expect("reorder: later first", mpcbus_deliver(&mpc_bus, &y, 2, MPC_ATTACK_NONE), MPC_OK);
+  ok &= mpc_expect("reorder: earlier second", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_NONE), MPC_ERR_ORDER);
+  ok &= mpc_expect("send 3 to 2", mpctrans_send(&mpc_a[2], &x, 1, 4, 2, hello, 5), MPC_OK);
+  mpctrans_advance(&mpc_a[1], 2);
+  ok &= mpc_expect("out of round", mpcbus_deliver(&mpc_bus, &x, 2, MPC_ATTACK_NONE), MPC_ERR_ORDER);
+  ok &= mpc_expect("send in old round", mpctrans_send(&mpc_a[1], &x, 1, 4, 3, hello, 5), MPC_ERR_ORDER);
+  x = p0;
+  x.hdr.sender = 0;
+  ok &= mpc_expect("sender 0", mpctrans_recv(&mpc_a[1], &x), MPC_ERR_BAD_PARTY);
+  x.hdr.sender = 6;
+  ok &= mpc_expect("sender 6", mpctrans_recv(&mpc_a[1], &x), MPC_ERR_BAD_PARTY);
+  x = p0;
+  x.hdr.receiver = 6;
+  ok &= mpc_expect("receiver 6", mpctrans_recv(&mpc_a[1], &x), MPC_ERR_BAD_PARTY);
+  x = p0;
+  x.hdr.body_len = MPC_BODY_MAX + 1;
+  ok &= mpc_expect("oversized body", mpctrans_recv(&mpc_a[1], &x), MPC_ERR_SIZE);
+  ok &= mpc_expect("send oversized", mpctrans_send(&mpc_a[0], &x, 2, 4, 2, hello, MPC_BODY_MAX + 1), MPC_ERR_SIZE);
+  ok &= mpc_expect("send to self", mpctrans_send(&mpc_a[0], &x, 2, 4, 1, hello, 5), MPC_ERR_BAD_PARTY);
+  if (mpc_a[0].inbox_count != 0 || mpc_a[1].inbox_count != 2 || mpc_a[2].inbox_count != 2 ||
+      mpc_a[3].inbox_count != 1 || mpc_a[4].inbox_count != 1) {
+    printf("FAIL mpctrans refusal rows changed an inbox (%u, %u, %u, %u, %u)\n", mpc_a[0].inbox_count,
+           mpc_a[1].inbox_count, mpc_a[2].inbox_count, mpc_a[3].inbox_count, mpc_a[4].inbox_count);
+    ok = 0;
+  }
+  return ok;
+}
+
+static int bcast_expect(const char *row, MpcErr got, MpcErr want) {
+  if (got == want)
+    return 1;
+  printf("FAIL mpcbcast %s: got %d, want %d\n", row, (int)got, (int)want);
+  return 0;
+}
+
+static unsigned popcount5(uint8_t mask) {
+  unsigned i, c = 0;
+  for (i = 0; i < TSHARE_PARTIES; i++)
+    c += (mask >> i) & 1u;
+  return c;
+}
+
+/* Static broadcast party states (5 * ~36 KiB) to stay off the stack. */
+static MpcPartyNet mpc_bnet[TSHARE_PARTIES];
+static MpcBcastParty mpc_bp[TSHARE_PARTIES];
+static MpcBus mpc_bbus;
+
+/* Signed echo / bounded Dolev-Strong (t + 1 = 3) broadcast, digest chain
+ * (D_r, H_r), equivocation evidence, and commit-agree-reveal coin toss
+ * (S8b U2, Q-S8b-3, D431): rows 1 to 6 of W/S8b-U2-PROMPT.md. */
+static int mpcbcast_regressions(void) {
+  uint8_t seeds[TSHARE_PARTIES][32];
+  MpcRoster r;
+  MpcPartyNet *ptrs[TSHARE_PARTIES];
+  TfheDrbg drbg_mpc[TSHARE_PARTIES], drbg_s6b[TSHARE_PARTIES], ref_masks, masks;
+  TkeygenToss ref_toss;
+  uint8_t ref_joint[SHA512_BYTES], ref_draw[32], joint[SHA512_BYTES], draw[32];
+  uint8_t h0[SHA512_BYTES], bad_h[SHA512_BYTES], dseed[TFHE_SEED_BYTES];
+  uint8_t rev_body[MPC_TOSS_REVEAL_BODY_BYTES];
+  MpcMsg msg, msg_a, msg_b, m1, m2, m3, raw_rev;
+  MpcEvidence ev, bad_ev, dec_ev;
+  uint8_t ev_bytes[MPC_EVIDENCE_BODY_BYTES];
+  MpcRoundCert cert, bad_cert;
+  int ok = 1, sent;
+  unsigned i, j;
+
+  for (i = 0; i < TSHARE_PARTIES; i++)
+    for (j = 0; j < 32; j++)
+      seeds[i][j] = (uint8_t)(43 * i + 11 * j + 3);
+  mpc_roster(&r, 0xc0, 1, seeds);
+  mpcbcast_H0(h0, &r);
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= bcast_expect("party init", mpctrans_party_init(&mpc_bnet[i], &r, i + 1, seeds[i]), MPC_OK);
+    ptrs[i] = &mpc_bnet[i];
+    mpcbcast_party_init(&mpc_bp[i], &mpc_bnet[i]);
+  }
+  if (!ok)
+    return 0;
+  mpcbus_init(&mpc_bbus, ptrs);
+
+  /* Row 1: honest 5-party echo broadcast + digest chain (D_1, H_1) +
+   * commit-agree-reveal coin toss matching S6b tkeygen_toss_joint. */
+  memset(&ref_toss, 0, sizeof ref_toss);
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    for (j = 0; j < TFHE_SEED_BYTES; j++)
+      dseed[j] = (uint8_t)(17 * i + 5 * j + 9);
+    tfhe_drbg_init(&drbg_mpc[i], dseed);
+    tfhe_drbg_init(&drbg_s6b[i], dseed);
+    if (!tkeygen_toss_draw(&ref_toss, i + 1, &drbg_s6b[i])) {
+      puts("FAIL mpcbcast ref toss draw");
+      return 0;
+    }
+  }
+  if (!tkeygen_toss_joint(ref_joint, &ref_masks, &ref_toss)) {
+    puts("FAIL mpcbcast ref toss joint");
+    return 0;
+  }
+  for (i = 0; i < 32; i++)
+    ref_draw[i] = (uint8_t)tfhe_drbg_bytes(&ref_masks, 1);
+
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    mpcbcast_round_begin(&mpc_bp[i], 1, MPC_KIND_TOSS_COMMIT);
+    ok &= bcast_expect("toss commit", mpcbcast_toss_commit(&mpc_bp[i], &msg, &drbg_mpc[i]), MPC_OK);
+    ok &= bcast_expect("post commit", mpcbus_post(&mpc_bbus, &msg), MPC_OK);
+  }
+  ok &= bcast_expect("toss commit already sent", mpcbcast_toss_commit(&mpc_bp[0], &msg, &drbg_mpc[0]), MPC_ERR_ORDER);
+  if (mpcbus_flush(&mpc_bbus) != 0) {
+    puts("FAIL mpcbcast row1 commit flush");
+    ok = 0;
+  }
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    if (mpcbcast_step_val(&mpc_bp[i]) != 0) {
+      printf("FAIL mpcbcast row1 step_val party %u\n", i + 1);
+      ok = 0;
+    }
+  }
+
+  /* Row 6a (part 1): premature reveal before D_commit is agreed (sender + receiver). */
+  ok &= bcast_expect("premature reveal sender pre-echo", mpcbcast_toss_reveal(&mpc_bp[0], &raw_rev, 2),
+                     MPC_ERR_NOT_AGREED);
+  memset(&raw_rev, 0, sizeof raw_rev);
+  raw_rev.hdr.round = 2;
+  raw_rev.hdr.kind = MPC_KIND_TOSS_REVEAL;
+  raw_rev.hdr.sender = 1;
+  raw_rev.hdr.body_len = MPC_TOSS_REVEAL_BODY_BYTES;
+  memset(rev_body, 0, sizeof rev_body);
+  rev_body[0] = 1;
+  memcpy(rev_body + 4, mpc_bp[0].toss_own_seed, TKEYGEN_SEED_BYTES);
+  raw_rev.body = rev_body;
+  ok &= bcast_expect("premature reveal receiver pre-echo", mpcbcast_recv_reveal(&mpc_bp[1], &raw_rev),
+                     MPC_ERR_NOT_AGREED);
+
+  /* Row 1 sub-round 2 (ECHO) and sub-round 3 (clean: zero DS_RELAY traffic). */
+  ok &= bcast_expect("row1 invalid echo receiver", mpcbcast_send_relay(&mpc_bp[0], &msg, 2, 1, &sent),
+                     MPC_ERR_BAD_PARTY);
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= bcast_expect("row1 send echo", mpcbcast_send_relay(&mpc_bp[i], &msg, 2, 0, &sent), MPC_OK);
+    if (!sent) {
+      puts("FAIL mpcbcast row1 echo not sent");
+      ok = 0;
+    }
+    ok &= bcast_expect("row1 post echo", mpcbus_post(&mpc_bbus, &msg), MPC_OK);
+  }
+  if (mpcbus_flush(&mpc_bbus) != 0) {
+    puts("FAIL mpcbcast row1 echo flush");
+    ok = 0;
+  }
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    if (mpcbcast_step_relay(&mpc_bp[i], 2) != 0) {
+      printf("FAIL mpcbcast row1 step_relay 2 party %u\n", i + 1);
+      ok = 0;
+    }
+  }
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= bcast_expect("row1 send ds3", mpcbcast_send_relay(&mpc_bp[i], &msg, 3, 0, &sent), MPC_OK);
+    if (sent != 0) {
+      printf("FAIL mpcbcast row1 unexpected ds3 traffic party %u\n", i + 1);
+      ok = 0;
+    }
+    if (mpcbcast_step_relay(&mpc_bp[i], 3) != 0) {
+      printf("FAIL mpcbcast row1 step_relay 3 party %u\n", i + 1);
+      ok = 0;
+    }
+    mpcbcast_finalize_round(&mpc_bp[i]);
+  }
+  /* Row 6a (part 2): premature reveal STILL refused after finalize before cert. */
+  ok &= bcast_expect("premature reveal sender pre-cert", mpcbcast_toss_reveal(&mpc_bp[0], &raw_rev, 2),
+                     MPC_ERR_NOT_AGREED);
+  ok &= bcast_expect("premature reveal receiver pre-cert", mpcbcast_recv_reveal(&mpc_bp[1], &raw_rev),
+                     MPC_ERR_NOT_AGREED);
+
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= bcast_expect("row1 send digest", mpcbcast_send_digest(&mpc_bp[i], &msg), MPC_OK);
+    ok &= bcast_expect("row1 post digest", mpcbus_post(&mpc_bbus, &msg), MPC_OK);
+  }
+  if (mpcbus_flush(&mpc_bbus) != 0) {
+    puts("FAIL mpcbcast row1 digest flush");
+    ok = 0;
+  }
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    if (mpcbcast_step_digest(&mpc_bp[i]) != 0 || !mpc_bp[i].has_cert || !mpc_bp[i].toss_agreed) {
+      printf("FAIL mpcbcast row1 digest/cert party %u\n", i + 1);
+      ok = 0;
+    }
+    if (memcmp(mpc_bp[i].D, mpc_bp[0].D, SHA512_BYTES) != 0 || memcmp(mpc_bp[i].H, mpc_bp[0].H, SHA512_BYTES) != 0) {
+      printf("FAIL mpcbcast row1 digest mismatch party %u\n", i + 1);
+      ok = 0;
+    }
+    for (j = 0; j < TSHARE_PARTIES; j++) {
+      if (mpc_bp[i].slot[j].status != MPC_SLOT_DECIDED || popcount5(mpc_bp[i].slot[j].item[0].echo_mask) < 3u) {
+        printf("FAIL mpcbcast row1 slot %u party %u\n", j + 1, i + 1);
+        ok = 0;
+      }
+    }
+  }
+  cert = mpc_bp[0].cert;
+  ok &= bcast_expect("row1 cert verify", mpcbcast_cert_verify(&r, &cert, h0), MPC_OK);
+
+  /* Row 1 reveal round 2 and byte-for-byte S6b comparison. */
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= bcast_expect("row1 toss reveal", mpcbcast_toss_reveal(&mpc_bp[i], &msg, 2), MPC_OK);
+    ok &= bcast_expect("row1 post reveal", mpcbus_post(&mpc_bbus, &msg), MPC_OK);
+  }
+  if (mpcbus_flush(&mpc_bbus) != 0) {
+    puts("FAIL mpcbcast row1 reveal flush");
+    ok = 0;
+  }
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    if (mpcbcast_step_reveal(&mpc_bp[i]) != 0) {
+      printf("FAIL mpcbcast row1 step_reveal party %u\n", i + 1);
+      ok = 0;
+    }
+    ok &= bcast_expect("row1 toss finish", mpcbcast_toss_finish(&mpc_bp[i], joint, &masks), MPC_OK);
+    for (j = 0; j < 32; j++)
+      draw[j] = (uint8_t)tfhe_drbg_bytes(&masks, 1);
+    if (memcmp(joint, ref_joint, SHA512_BYTES) != 0 || memcmp(draw, ref_draw, 32) != 0) {
+      printf("FAIL mpcbcast row1 S6b toss mismatch party %u\n", i + 1);
+      ok = 0;
+    }
+  }
+
+  /* Row 2: split-view equivocation by corrupt P1 (vA to P2,P3; vB to P4,P5). */
+  {
+    static const uint8_t va[5] = {'v', 'a', 'l', '-', 'A'};
+    static const uint8_t vb[5] = {'v', 'a', 'l', '-', 'B'};
+    uint8_t h1[SHA512_BYTES], want_h3[SHA512_BYTES];
+    memcpy(h1, mpc_bp[1].H, SHA512_BYTES);
+    for (i = 0; i < TSHARE_PARTIES; i++)
+      mpcbcast_round_begin(&mpc_bp[i], 3, MPC_KIND_VAL);
+    ok &= bcast_expect("row2 send vA", mpcbcast_send_val(&mpc_bp[0], &msg_a, 0, va, sizeof va), MPC_OK);
+    ok &= bcast_expect("row2 send vB", mpcbcast_send_val(&mpc_bp[0], &msg_b, 0, vb, sizeof vb), MPC_OK);
+    ok &= bcast_expect("row2 vA->P2", mpcbus_deliver(&mpc_bbus, &msg_a, 2, MPC_ATTACK_NONE), MPC_OK);
+    ok &= bcast_expect("row2 vA->P3", mpcbus_deliver(&mpc_bbus, &msg_a, 3, MPC_ATTACK_NONE), MPC_OK);
+    ok &= bcast_expect("row2 vB->P4", mpcbus_deliver(&mpc_bbus, &msg_b, 4, MPC_ATTACK_NONE), MPC_OK);
+    ok &= bcast_expect("row2 vB->P5", mpcbus_deliver(&mpc_bbus, &msg_b, 5, MPC_ATTACK_NONE), MPC_OK);
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      if (mpcbcast_step_val(&mpc_bp[i]) != 0)
+        ok = 0;
+    }
+    /* Sub-round 2 (ECHO) among honest P2..P5. */
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      ok &= bcast_expect("row2 send echo", mpcbcast_send_relay(&mpc_bp[i], &msg, 2, 0, &sent), MPC_OK);
+      if (!sent)
+        ok = 0;
+      for (j = 1; j < TSHARE_PARTIES; j++)
+        if (j != i)
+          ok &= bcast_expect("row2 echo deliver", mpcbus_deliver(&mpc_bbus, &msg, j + 1, MPC_ATTACK_NONE), MPC_OK);
+    }
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      if (mpcbcast_step_relay(&mpc_bp[i], 2) != 0)
+        ok = 0;
+    }
+    /* Sub-round 3 (DS_RELAY) among honest P2..P5. */
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      ok &= bcast_expect("row2 send ds3", mpcbcast_send_relay(&mpc_bp[i], &msg, 3, 0, &sent), MPC_OK);
+      if (!sent)
+        ok = 0;
+      for (j = 1; j < TSHARE_PARTIES; j++)
+        if (j != i)
+          ok &= bcast_expect("row2 ds3 deliver", mpcbus_deliver(&mpc_bbus, &msg, j + 1, MPC_ATTACK_NONE), MPC_OK);
+    }
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      if (mpcbcast_step_relay(&mpc_bp[i], 3) != 0)
+        ok = 0;
+      mpcbcast_finalize_round(&mpc_bp[i]);
+    }
+    mpcbcast_H_step(want_h3, h1, mpc_bp[1].D);
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      const MpcBcastSlot *s0 = &mpc_bp[i].slot[0];
+      if (s0->status != MPC_SLOT_BOT_EQUIV || !s0->blamed || !s0->has_evidence ||
+          s0->evidence.hdr_a.sender != 1) {
+        printf("FAIL mpcbcast row2 equivocation status/blame party %u\n", i + 1);
+        ok = 0;
+      }
+      if (memcmp(mpc_bp[i].D, mpc_bp[1].D, SHA512_BYTES) != 0 ||
+          memcmp(mpc_bp[i].H, want_h3, SHA512_BYTES) != 0) {
+        printf("FAIL mpcbcast row2 digest agreement party %u\n", i + 1);
+        ok = 0;
+      }
+    }
+    ev = mpc_bp[1].slot[0].evidence;
+    ok &= bcast_expect("row2 evidence verify", mpcbcast_evidence_verify(&r, &ev), MPC_OK);
+    mpcbcast_evidence_encode(ev_bytes, &ev);
+    ok &= bcast_expect("row2 evidence decode", mpcbcast_evidence_decode(&dec_ev, ev_bytes, sizeof ev_bytes), MPC_OK);
+    ok &= bcast_expect("row2 decoded evidence verify", mpcbcast_evidence_verify(&r, &dec_ev), MPC_OK);
+  }
+
+  /* Row 3: bounded Dolev-Strong (t + 1 = 3)-round relay under t = 2 corrupt
+   * parties: P1 -> P2 (s1) -> P3 (s2) -> P4, P5 (s3). */
+  {
+    static const uint8_t v3[10] = {'d', 's', '-', '3', '-', 'r', 'o', 'u', 'n', 'd'};
+    uint8_t h3[SHA512_BYTES], want_h4[SHA512_BYTES];
+    memcpy(h3, mpc_bp[2].H, SHA512_BYTES);
+    for (i = 0; i < TSHARE_PARTIES; i++)
+      mpcbcast_round_begin(&mpc_bp[i], 4, MPC_KIND_VAL);
+    ok &= bcast_expect("row3 send P1", mpcbcast_send_val(&mpc_bp[0], &m1, 0, v3, sizeof v3), MPC_OK);
+    ok &= bcast_expect("row3 P1->P2", mpcbus_deliver(&mpc_bbus, &m1, 2, MPC_ATTACK_NONE), MPC_OK);
+    for (i = 1; i < TSHARE_PARTIES; i++) {
+      if (mpcbcast_step_val(&mpc_bp[i]) != 0)
+        ok = 0;
+    }
+    ok &= bcast_expect("row3 send P2 s2", mpcbcast_send_relay(&mpc_bp[1], &m2, 2, 0, &sent), MPC_OK);
+    if (!sent)
+      ok = 0;
+    ok &= bcast_expect("row3 P2->P3 s2", mpcbus_deliver(&mpc_bbus, &m2, 3, MPC_ATTACK_NONE), MPC_OK);
+    for (i = 2; i < TSHARE_PARTIES; i++) {
+      if (mpcbcast_step_relay(&mpc_bp[i], 2) != 0)
+        ok = 0;
+    }
+    ok &= bcast_expect("row3 send P3 s3", mpcbcast_send_relay(&mpc_bp[2], &m3, 3, 0, &sent), MPC_OK);
+    if (!sent) {
+      puts("FAIL mpcbcast row3 P3 did not relay in sub-round 3");
+      ok = 0;
+    } else {
+      ok &= bcast_expect("row3 P3->P4 s3", mpcbus_deliver(&mpc_bbus, &m3, 4, MPC_ATTACK_NONE), MPC_OK);
+      ok &= bcast_expect("row3 P3->P5 s3", mpcbus_deliver(&mpc_bbus, &m3, 5, MPC_ATTACK_NONE), MPC_OK);
+    }
+    for (i = 2; i < TSHARE_PARTIES; i++) {
+      if (mpcbcast_step_relay(&mpc_bp[i], 3) != 0)
+        ok = 0;
+      mpcbcast_finalize_round(&mpc_bp[i]);
+    }
+    mpcbcast_H_step(want_h4, h3, mpc_bp[2].D);
+    for (i = 2; i < TSHARE_PARTIES; i++) {
+      const MpcBcastSlot *s0 = &mpc_bp[i].slot[0];
+      if (s0->status != MPC_SLOT_DECIDED || s0->item[0].val_len != sizeof v3 ||
+          memcmp(s0->item[0].val, v3, sizeof v3) != 0) {
+        printf("FAIL mpcbcast row3 3-round relay agreement party %u\n", i + 1);
+        ok = 0;
+      }
+      if (memcmp(mpc_bp[i].D, mpc_bp[2].D, SHA512_BYTES) != 0 ||
+          memcmp(mpc_bp[i].H, want_h4, SHA512_BYTES) != 0) {
+        printf("FAIL mpcbcast row3 digest agreement party %u\n", i + 1);
+        ok = 0;
+      }
+    }
+  }
+
+  /* Row 4: forged MpcEvidence refused (identical hashes, bad sig, mismatched
+   * round or sender). */
+  bad_ev = ev;
+  bad_ev.hdr_b = ev.hdr_a;
+  memcpy(bad_ev.sig_b, ev.sig_a, ED25519_SIG_BYTES);
+  ok &= bcast_expect("row4 identical evidence", mpcbcast_evidence_verify(&r, &bad_ev), MPC_ERR_NO_CONFLICT);
+  bad_ev = ev;
+  bad_ev.sig_a[0] ^= 1u;
+  ok &= bcast_expect("row4 bad sig_a", mpcbcast_evidence_verify(&r, &bad_ev), MPC_ERR_BAD_SIG);
+  bad_ev = ev;
+  bad_ev.sig_b[63] ^= 1u;
+  ok &= bcast_expect("row4 bad sig_b", mpcbcast_evidence_verify(&r, &bad_ev), MPC_ERR_BAD_SIG);
+  bad_ev = ev;
+  bad_ev.hdr_b = m1.hdr;
+  memcpy(bad_ev.sig_b, m1.sig, ED25519_SIG_BYTES);
+  ok &= bcast_expect("row4 mismatched round", mpcbcast_evidence_verify(&r, &bad_ev), MPC_ERR_SLOT);
+  bad_ev = ev;
+  bad_ev.hdr_b.sender = 2;
+  ok &= bcast_expect("row4 mismatched sender", mpcbcast_evidence_verify(&r, &bad_ev), MPC_ERR_SLOT);
+
+  /* Row 5: digest chain / certificate tamper refused. */
+  memcpy(bad_h, h0, SHA512_BYTES);
+  bad_h[0] ^= 1u;
+  ok &= bcast_expect("row5 wrong H_prev", mpcbcast_cert_verify(&r, &cert, bad_h), MPC_ERR_CERT);
+  bad_cert = cert;
+  bad_cert.count = 2;
+  ok &= bcast_expect("row5 under 3 signers", mpcbcast_cert_verify(&r, &bad_cert, h0), MPC_ERR_CERT);
+  bad_cert = cert;
+  bad_cert.signer[1] = bad_cert.signer[0];
+  memcpy(bad_cert.sig[1], bad_cert.sig[0], ED25519_SIG_BYTES);
+  ok &= bcast_expect("row5 duplicate signer", mpcbcast_cert_verify(&r, &bad_cert, h0), MPC_ERR_CERT);
+  bad_cert = cert;
+  bad_cert.D[0] ^= 1u;
+  ok &= bcast_expect("row5 tampered D_r", mpcbcast_cert_verify(&r, &bad_cert, h0), MPC_ERR_CERT);
+  mpcbcast_H_step(bad_cert.H, h0, bad_cert.D);
+  ok &= bcast_expect("row5 tampered D_r recomputed H", mpcbcast_cert_verify(&r, &bad_cert, h0), MPC_ERR_BAD_SIG);
+
+  /* Row 6b..6d: unagreed commit, mismatched reveal, wrong H_{r_c}. */
+  mpc_bp[1].toss_commit_ok[4] = 0;
+  memset(&raw_rev, 0, sizeof raw_rev);
+  raw_rev.hdr.round = 5;
+  raw_rev.hdr.kind = MPC_KIND_TOSS_REVEAL;
+  raw_rev.hdr.sender = 5;
+  raw_rev.hdr.body_len = MPC_TOSS_REVEAL_BODY_BYTES;
+  memset(rev_body, 0, sizeof rev_body);
+  rev_body[0] = 5;
+  memcpy(rev_body + 4, mpc_bp[4].toss_own_seed, TKEYGEN_SEED_BYTES);
+  memcpy(rev_body + 4 + TKEYGEN_SEED_BYTES, mpc_bp[1].toss_commit_H, SHA512_BYTES);
+  raw_rev.body = rev_body;
+  ok &= bcast_expect("row6 unagreed commit", mpcbcast_recv_reveal(&mpc_bp[1], &raw_rev), MPC_ERR_NOT_AGREED);
+
+  /* Mismatched reveal: flip bit 0 of party 1's revealed seed; must refuse and blame party 1. */
+  rev_body[0] = 1;
+  memcpy(rev_body + 4, mpc_bp[0].toss_own_seed, TKEYGEN_SEED_BYTES);
+  rev_body[4] ^= 1u;
+  memcpy(rev_body + 4 + TKEYGEN_SEED_BYTES, mpc_bp[1].toss_commit_H, SHA512_BYTES);
+  mpctrans_advance(&mpc_bnet[0], 5);
+  mpctrans_advance(&mpc_bnet[1], 5);
+  ok &= bcast_expect("row6 send bad reveal",
+                     mpctrans_send(&mpc_bnet[0], &msg, 5, MPC_KIND_TOSS_REVEAL, 0, rev_body, sizeof rev_body),
+                     MPC_OK);
+  ok &= bcast_expect("row6 deliver bad reveal", mpcbus_deliver(&mpc_bbus, &msg, 2, MPC_ATTACK_NONE), MPC_OK);
+  mpc_bp[1].toss_blamed[0] = 0;
+  ok &= bcast_expect("row6 mismatched reveal", mpcbcast_recv_reveal(&mpc_bp[1], &mpc_bnet[1].inbox[0]),
+                     MPC_ERR_REVEAL);
+  mpc_bnet[1].inbox_count = 0;
+  if (!mpc_bp[1].toss_blamed[0]) {
+    puts("FAIL mpcbcast row6 mismatched reveal did not blame party 1");
+    ok = 0;
+  }
+
+  /* Wrong H_{r_c} in reveal: must refuse and blame sender. */
+  rev_body[0] = 2;
+  memcpy(rev_body + 4, mpc_bp[1].toss_own_seed, TKEYGEN_SEED_BYTES);
+  memcpy(rev_body + 4 + TKEYGEN_SEED_BYTES, mpc_bp[0].toss_commit_H, SHA512_BYTES);
+  rev_body[4 + TKEYGEN_SEED_BYTES] ^= 1u;
+  ok &= bcast_expect("row6 sign wrong H reveal",
+                     mpctrans_send(&mpc_bnet[1], &raw_rev, 5, MPC_KIND_TOSS_REVEAL, 0, rev_body, sizeof rev_body),
+                     MPC_OK);
+  mpc_bp[0].toss_blamed[1] = 0;
+  ok &= bcast_expect("row6 wrong H reveal", mpcbcast_recv_reveal(&mpc_bp[0], &raw_rev), MPC_ERR_REVEAL);
+  if (!mpc_bp[0].toss_blamed[1]) {
+    puts("FAIL mpcbcast row6 wrong H reveal did not blame party 2");
+    ok = 0;
+  }
+  return ok;
+}
+
+static int fault_expect(const char *row, MpcErr got, MpcErr want) {
+  if (got == want)
+    return 1;
+  printf("FAIL mpcfault %s: got %d, want %d\n", row, (int)got, (int)want);
+  return 0;
+}
+
+static MpcFaultDeal mpc_fdeals[TSHARE_PARTIES];
+static MpcFaultDeal mpc_fmasks[TSHARE_PARTIES];
+
+static MpcErr fault_finish_ceremony(TshareFe *v_out, TshareFe *s_out, const TshareFe r_shares[TSHARE_PARTIES],
+                                    const TshareFe s_shares[TSHARE_PARTIES],
+                                    const MpcFaultDeal z_deals[TSHARE_PARTIES], const MpcRoster *roster,
+                                    uint32_t z_round, uint32_t mask_round_base, const MpcFaultSet *fs,
+                                    TfheDrbg drbg[TSHARE_PARTIES]) {
+  TshareFe w[TSHARE_PARTIES];
+  MpcErr e;
+  unsigned i, j, k;
+  e = mpcfault_quorum(fs, TSHARE_THRESHOLD);
+  if (e != MPC_OK)
+    return e;
+  e = mpcfault_open_t(s_out, s_shares, fs);
+  if (e != MPC_OK)
+    return e;
+  for (i = 1; i <= TSHARE_PARTIES; i++) {
+    TshareFe zi = tshare_from_u64(0);
+    if (mpcfault_is_excluded(fs, i))
+      continue;
+    for (j = 1; j <= TSHARE_PARTIES; j++) {
+      if (mpcfault_is_excluded(fs, j))
+        continue;
+      e = mpcfault_share_verify(roster, z_round, j, i, MPC_FAULT_SLOT_Z,
+                                z_deals[j - 1].share[MPC_FAULT_SLOT_Z][i - 1],
+                                z_deals[j - 1].opening[MPC_FAULT_SLOT_Z][i - 1],
+                                z_deals[j - 1].commit[MPC_FAULT_SLOT_Z][i - 1]);
+      if (e != MPC_OK)
+        return e;
+      zi = tshare_add(zi, z_deals[j - 1].share[MPC_FAULT_SLOT_Z][i - 1]);
+    }
+    w[i - 1] = tshare_add(tshare_mul(r_shares[i - 1], r_shares[i - 1]), zi);
+  }
+  for (k = 1; k <= TSHARE_PARTIES; k++) {
+    uint8_t mask_commits[TSHARE_PARTIES][TSHARE_PARTIES][SHA512_BYTES];
+    TshareFe masked[TSHARE_PARTIES], r_k, z_k;
+    TshareFe z_open_share[TSHARE_PARTIES];
+    uint8_t z_open_nonce[TSHARE_PARTIES][MPC_FAULT_OPENING_BYTES];
+    uint8_t z_open_commit[TSHARE_PARTIES][SHA512_BYTES];
+    uint32_t mround = mask_round_base + k;
+    if (!mpcfault_is_excluded(fs, k))
+      continue;
+    memset(mask_commits, 0, sizeof mask_commits);
+    for (j = 1; j <= TSHARE_PARTIES; j++) {
+      if (mpcfault_is_excluded(fs, j))
+        continue;
+      e = mpcfault_deal_mask(&mpc_fmasks[j - 1], roster, mround, j, &drbg[j - 1]);
+      if (e != MPC_OK)
+        return e;
+      for (i = 0; i < TSHARE_PARTIES; i++)
+        memcpy(mask_commits[j - 1][i], mpc_fmasks[j - 1].commit[MPC_FAULT_SLOT_MASK][i], SHA512_BYTES);
+    }
+    e = mpcfault_mask_combine(masked, r_shares, mpc_fmasks, mask_commits, roster, mround, fs, k);
+    if (e != MPC_OK)
+      return e;
+    e = mpcfault_recover_point(&r_k, masked, fs, k);
+    if (e != MPC_OK)
+      return e;
+    for (j = 0; j < TSHARE_PARTIES; j++) {
+      z_open_share[j] = z_deals[j].share[MPC_FAULT_SLOT_Z][k - 1];
+      memcpy(z_open_nonce[j], z_deals[j].opening[MPC_FAULT_SLOT_Z][k - 1], MPC_FAULT_OPENING_BYTES);
+      memcpy(z_open_commit[j], z_deals[j].commit[MPC_FAULT_SLOT_Z][k - 1], SHA512_BYTES);
+    }
+    e = mpcfault_recover_dealer_sum(&z_k, k, MPC_FAULT_SLOT_Z, z_open_share, z_open_nonce, z_open_commit, roster,
+                                    z_round, fs);
+    if (e != MPC_OK)
+      return e;
+    w[k - 1] = tshare_add(tshare_mul(r_k, r_k), z_k);
+  }
+  return mpcfault_open_2t(v_out, w, fs);
+}
+
+/* Complaint-and-reveal, equivocation exclusion, masked degree-2t share
+ * recovery, and quorum abort (S8b U3, D435). */
+static int mpcfault_regressions(void) {
+  uint8_t seeds[TSHARE_PARTIES][32];
+  uint8_t dseed[TFHE_SEED_BYTES];
+  uint8_t digest1[SHA512_BYTES], digest2[SHA512_BYTES];
+  uint8_t cbody2[MPC_FAULT_COMPLAINT_BODY_BYTES], dbody2[MPC_FAULT_DEFENSE_BODY_BYTES];
+  uint8_t cbody_ex[MPC_FAULT_COMPLAINT_BODY_BYTES];
+  uint8_t cbody3[MPC_FAULT_COMPLAINT_BODY_BYTES], cbody4[MPC_FAULT_COMPLAINT_BODY_BYTES];
+  uint8_t dbody4[MPC_FAULT_DEFENSE_BODY_BYTES], dbody5[MPC_FAULT_DEFENSE_BODY_BYTES];
+  uint8_t bad_open[MPC_FAULT_OPENING_BYTES];
+  static const uint8_t eq_body_a[4] = {'D', 'C', 0, 1};
+  static const uint8_t eq_body_b[4] = {'D', 'C', 0, 2};
+  MpcRoster r;
+  TfheDrbg drbg[TSHARE_PARTIES];
+  TshareFe r_sec, s_sec, ref_v, ref_s;
+  TshareFe r_shares[TSHARE_PARTIES], s_shares[TSHARE_PARTIES], s_bad[TSHARE_PARTIES];
+  TshareFe v1, s1, v2, s2, v3, s3, v4, s4, v5, s5, adopted, tmp;
+  TshareFe u_chk[TSHARE_PARTIES];
+  MpcFaultSet fs;
+  MpcMsg cmsg2, dmsg2, cmsg_ex, cmsg3, cmsg4, dmsg4, bad_c, eq_a, eq_b, dmsg5;
+  MpcEvidence ev5, bad_ev;
+  uint32_t z_round = 10;
+  unsigned i, j;
+  int ok = 1;
+
+  for (i = 0; i < TSHARE_PARTIES; i++)
+    for (j = 0; j < 32; j++)
+      seeds[i][j] = (uint8_t)(53 * i + 11 * j + 5);
+  mpc_roster(&r, 0xd0, 1, seeds);
+  for (i = 0; i < TSHARE_PARTIES; i++) {
+    ok &= fault_expect("init party", mpctrans_party_init(&mpc_bnet[i], &r, i + 1, seeds[i]), MPC_OK);
+    memset(dseed, (int)(0x70 + i), sizeof dseed);
+    tfhe_drbg_init(&drbg[i], dseed);
+  }
+  if (!ok)
+    return 0;
+
+  /* Round A: honest degree-t sharings r (squared) and s (opened at degree t). */
+  r_sec = tshare_random(&drbg[0]);
+  s_sec = tshare_random(&drbg[1]);
+  tkeygen_deal(r_shares, &r_sec, 1, TKEYGEN_DEGREE_T, &drbg[0]);
+  tkeygen_deal(s_shares, &s_sec, 1, TKEYGEN_DEGREE_T, &drbg[1]);
+  ref_v = tshare_mul(r_sec, r_sec);
+  ref_s = s_sec;
+
+  /* Round B: each dealer deals degree-2t zero sharing z_j with commitments. */
+  memset(mpc_fdeals, 0, sizeof mpc_fdeals);
+  for (j = 1; j <= TSHARE_PARTIES; j++)
+    ok &= fault_expect("deal z",
+                       mpcfault_deal_slot(&mpc_fdeals[j - 1], &r, z_round, j, MPC_FAULT_SLOT_Z, tshare_from_u64(0),
+                                          2u * TSHARE_THRESHOLD, &drbg[j - 1]),
+                       MPC_OK);
+  mpcfault_commit_digest(digest1, &r, z_round, 1, mpc_fdeals[0].commit);
+  mpcfault_commit_digest(digest2, &r, z_round, 2, mpc_fdeals[1].commit);
+  if (memcmp(digest1, digest2, SHA512_BYTES) == 0) {
+    puts("FAIL mpcfault commit digest collision");
+    ok = 0;
+  }
+
+  /* Row 1: 0-cheater baseline ceremony (v1 == r^2, s1 == s) and mask self-check. */
+  mpcfault_set_init(&fs);
+  ok &= fault_expect("row1 baseline",
+                     fault_finish_ceremony(&v1, &s1, r_shares, s_shares, mpc_fdeals, &r, z_round, 100, &fs, drbg),
+                     MPC_OK);
+  if (!tshare_eq(v1, ref_v) || !tshare_eq(s1, ref_s)) {
+    puts("FAIL mpcfault row1 baseline output");
+    ok = 0;
+  }
+  ok &= fault_expect("row1 deal mask check", mpcfault_deal_mask(&mpc_fmasks[0], &r, 101, 1, &drbg[0]), MPC_OK);
+  for (i = 1; i <= TSHARE_PARTIES; i++)
+    u_chk[i - 1] = mpcfault_mask_point(i, 3, mpc_fmasks[0].share[MPC_FAULT_SLOT_MASK][i - 1]);
+  ok &= fault_expect("row1 mask check ok", mpcfault_mask_check(u_chk, 3), MPC_OK);
+  u_chk[2] = tshare_from_u64(1);
+  ok &= fault_expect("row1 mask check nonzero at k", mpcfault_mask_check(u_chk, 3), MPC_ERR_DEGREE);
+  u_chk[2] = tshare_from_u64(0);
+  u_chk[4] = tshare_add(u_chk[4], tshare_from_u64(1));
+  ok &= fault_expect("row1 mask check bad degree", mpcfault_mask_check(u_chk, 3), MPC_ERR_DEGREE);
+
+  /* Row 2: 1 cheater (dealer 3 sends bad z share to party 1, bad defense with
+   * wrong opening) -> E = {3}, recover k = 3, outputs equal row 1. */
+  mpcfault_set_init(&fs);
+  ok &= fault_expect("row2 bad share verify",
+                     mpcfault_share_verify(&r, z_round, 3, 1, MPC_FAULT_SLOT_Z,
+                                           tshare_add(mpc_fdeals[2].share[MPC_FAULT_SLOT_Z][0], tshare_from_u64(1)),
+                                           mpc_fdeals[2].opening[MPC_FAULT_SLOT_Z][0],
+                                           mpc_fdeals[2].commit[MPC_FAULT_SLOT_Z][0]),
+                     MPC_ERR_COMMIT);
+  ok &= fault_expect("row2 send complaint",
+                     mpcfault_send_complaint(&mpc_bnet[0], &cmsg2, cbody2, 11, z_round, 3, MPC_FAULT_SLOT_Z), MPC_OK);
+  memcpy(bad_open, mpc_fdeals[2].opening[MPC_FAULT_SLOT_Z][0], MPC_FAULT_OPENING_BYTES);
+  bad_open[0] ^= 1u;
+  ok &= fault_expect("row2 send bad defense",
+                     mpcfault_send_defense(&mpc_bnet[2], &dmsg2, dbody2, 11, z_round, 1, MPC_FAULT_SLOT_Z,
+                                           mpc_fdeals[2].share[MPC_FAULT_SLOT_Z][0], bad_open),
+                     MPC_OK);
+  ok &= fault_expect("row2 bad defense judge",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[2].commit, z_round, 3, &cmsg2, &dmsg2, &adopted), MPC_ERR_DEFENSE);
+  if (fs.mask != (uint8_t)(1u << 2) || fs.reason[2] != MPC_FAULT_BAD_DEFENSE || fs.blamed != 0) {
+    printf("FAIL mpcfault row2 exclude mask=%u reason=%u blamed=%u\n", (unsigned)fs.mask, (unsigned)fs.reason[2],
+           (unsigned)fs.blamed);
+    ok = 0;
+  }
+  ok &= fault_expect("row2 quorum", mpcfault_quorum(&fs, TSHARE_THRESHOLD), MPC_OK);
+  ok &= fault_expect("row2 ceremony",
+                     fault_finish_ceremony(&v2, &s2, r_shares, s_shares, mpc_fdeals, &r, z_round, 200, &fs, drbg),
+                     MPC_OK);
+  if (!tshare_eq(v2, v1) || !tshare_eq(s2, s1)) {
+    puts("FAIL mpcfault row2 output mismatch");
+    ok = 0;
+  }
+  /* Degree and dealer-open consistency checks under |E| = 1 (4 active parties). */
+  memcpy(s_bad, s_shares, sizeof s_bad);
+  s_bad[4] = tshare_add(s_bad[4], tshare_from_u64(1));
+  ok &= fault_expect("row2 open_t degree mismatch", mpcfault_open_t(&tmp, s_bad, &fs), MPC_ERR_DEGREE);
+  ok &= fault_expect("row2 recover degree mismatch", mpcfault_recover_point(&tmp, s_bad, &fs, 3), MPC_ERR_DEGREE);
+  {
+    TshareFe z_bad_share[TSHARE_PARTIES];
+    uint8_t z_open_nonce[TSHARE_PARTIES][MPC_FAULT_OPENING_BYTES];
+    uint8_t z_open_commit[TSHARE_PARTIES][SHA512_BYTES];
+    for (j = 0; j < TSHARE_PARTIES; j++) {
+      z_bad_share[j] = mpc_fdeals[j].share[MPC_FAULT_SLOT_Z][2];
+      memcpy(z_open_nonce[j], mpc_fdeals[j].opening[MPC_FAULT_SLOT_Z][2], MPC_FAULT_OPENING_BYTES);
+      memcpy(z_open_commit[j], mpc_fdeals[j].commit[MPC_FAULT_SLOT_Z][2], SHA512_BYTES);
+    }
+    z_bad_share[0] = tshare_add(z_bad_share[0], tshare_from_u64(1));
+    ok &= fault_expect("row2 dealer open mismatch",
+                       mpcfault_recover_dealer_sum(&tmp, 3, MPC_FAULT_SLOT_Z, z_bad_share, z_open_nonce, z_open_commit,
+                                                   &r, z_round, &fs),
+                       MPC_ERR_COMMIT);
+  }
+  ok &= fault_expect("row2 excluded send complaint",
+                     mpcfault_send_complaint(&mpc_bnet[2], &cmsg_ex, cbody_ex, 11, z_round, 1, MPC_FAULT_SLOT_Z),
+                     MPC_OK);
+  ok &= fault_expect("row2 excluded complaint refused",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[0].commit, z_round, 1, &cmsg_ex, NULL, &adopted), MPC_ERR_EXCLUDED);
+  if (fs.mask != (uint8_t)(1u << 2)) {
+    puts("FAIL mpcfault row2 excluded complaint changed E");
+    ok = 0;
+  }
+
+  /* Row 3: 2 cheaters (dealer 4 bad share + missing defense, party 5
+   * equivocates on DEAL_COMMIT) -> E = {4, 5}; forged evidence refused;
+   * recover k = 4, 5 with 3 active; outputs equal row 1. */
+  mpcfault_set_init(&fs);
+  ok &= fault_expect("row3 send complaint",
+                     mpcfault_send_complaint(&mpc_bnet[1], &cmsg3, cbody3, 12, z_round, 4, MPC_FAULT_SLOT_Z), MPC_OK);
+  ok &= fault_expect("row3 missing defense judge",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[3].commit, z_round, 4, &cmsg3, NULL, &adopted), MPC_ERR_DEFENSE);
+  if (fs.mask != (uint8_t)(1u << 3) || fs.reason[3] != MPC_FAULT_NO_DEFENSE) {
+    puts("FAIL mpcfault row3 dealer4 exclude");
+    ok = 0;
+  }
+  ok &= fault_expect("row3 equiv send a",
+                     mpctrans_send(&mpc_bnet[4], &eq_a, 12, MPC_KIND_DEAL_COMMIT, 0, eq_body_a, sizeof eq_body_a),
+                     MPC_OK);
+  ok &= fault_expect("row3 equiv send b",
+                     mpctrans_send(&mpc_bnet[4], &eq_b, 12, MPC_KIND_DEAL_COMMIT, 0, eq_body_b, sizeof eq_body_b),
+                     MPC_OK);
+  ev5.hdr_a = eq_a.hdr;
+  memcpy(ev5.sig_a, eq_a.sig, ED25519_SIG_BYTES);
+  ev5.hdr_b = eq_b.hdr;
+  memcpy(ev5.sig_b, eq_b.sig, ED25519_SIG_BYTES);
+
+  bad_ev = ev5;
+  bad_ev.sig_b[0] ^= 1u;
+  ok &= fault_expect("row3 forged sig evidence", mpcfault_evidence_exclude(&fs, &r, &bad_ev), MPC_ERR_BAD_SIG);
+  if (fs.mask != (uint8_t)(1u << 3)) {
+    puts("FAIL mpcfault row3 forged sig changed E");
+    ok = 0;
+  }
+  bad_ev = ev5;
+  bad_ev.hdr_a.sender = 2;
+  bad_ev.hdr_b.sender = 2;
+  ok &= fault_expect("row3 forged sender evidence", mpcfault_evidence_exclude(&fs, &r, &bad_ev), MPC_ERR_BAD_SIG);
+  if (fs.mask != (uint8_t)(1u << 3)) {
+    puts("FAIL mpcfault row3 forged sender excluded honest party");
+    ok = 0;
+  }
+
+  ok &= fault_expect("row3 equiv exclude", mpcfault_evidence_exclude(&fs, &r, &ev5), MPC_OK);
+  if (fs.mask != (uint8_t)((1u << 3) | (1u << 4)) || fs.reason[4] != MPC_FAULT_EQUIVOCATION || !fs.has_evidence[4]) {
+    printf("FAIL mpcfault row3 exclude mask=%u\n", (unsigned)fs.mask);
+    ok = 0;
+  }
+  ok &= fault_expect("row3 quorum", mpcfault_quorum(&fs, TSHARE_THRESHOLD), MPC_OK);
+  ok &= fault_expect("row3 ceremony",
+                     fault_finish_ceremony(&v3, &s3, r_shares, s_shares, mpc_fdeals, &r, z_round, 300, &fs, drbg),
+                     MPC_OK);
+  if (!tshare_eq(v3, v1) || !tshare_eq(s3, s1)) {
+    puts("FAIL mpcfault row3 output mismatch");
+    ok = 0;
+  }
+
+  /* Row 4: false complaint by party 2 against honest dealer 1 -> MPC_OK,
+   * E empty, blamed = {2}, adopted == original share, outputs equal row 1. */
+  mpcfault_set_init(&fs);
+  ok &= fault_expect("row4 send complaint",
+                     mpcfault_send_complaint(&mpc_bnet[1], &cmsg4, cbody4, 13, z_round, 1, MPC_FAULT_SLOT_Z), MPC_OK);
+  bad_c = cmsg4;
+  bad_c.sig[0] ^= 1u;
+  ok &= fault_expect("row4 bad complaint sig",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[0].commit, z_round, 1, &bad_c, NULL, &adopted), MPC_ERR_BAD_SIG);
+  if (fs.mask != 0 || fs.blamed != 0) {
+    puts("FAIL mpcfault row4 bad complaint changed E");
+    ok = 0;
+  }
+  ok &= fault_expect("row4 send defense",
+                     mpcfault_send_defense(&mpc_bnet[0], &dmsg4, dbody4, 13, z_round, 2, MPC_FAULT_SLOT_Z,
+                                           mpc_fdeals[0].share[MPC_FAULT_SLOT_Z][1],
+                                           mpc_fdeals[0].opening[MPC_FAULT_SLOT_Z][1]),
+                     MPC_OK);
+  adopted = tshare_from_u64(0);
+  ok &= fault_expect("row4 wrong deal table",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[3].commit, z_round, 4, &cmsg4, &dmsg4, &adopted),
+                     MPC_ERR_SLOT);
+  ok &= fault_expect("row4 unrelated defense",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[0].commit, z_round, 1, &cmsg4, &dmsg2, &adopted),
+                     MPC_ERR_SLOT);
+  ok &= fault_expect("row4 attempted wrong deal and defense leave no faults", mpcfault_quorum(&fs, 0), MPC_OK);
+  ok &= fault_expect("row4 false complaint judge",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[0].commit, z_round, 1, &cmsg4, &dmsg4, &adopted), MPC_OK);
+  if (fs.mask != 0 || fs.blamed != (uint8_t)(1u << 1) ||
+      !tshare_eq(adopted, mpc_fdeals[0].share[MPC_FAULT_SLOT_Z][1])) {
+    printf("FAIL mpcfault row4 state mask=%u blamed=%u\n", (unsigned)fs.mask, (unsigned)fs.blamed);
+    ok = 0;
+  }
+  ok &= fault_expect("row4 ceremony",
+                     fault_finish_ceremony(&v4, &s4, r_shares, s_shares, mpc_fdeals, &r, z_round, 400, &fs, drbg),
+                     MPC_OK);
+  if (!tshare_eq(v4, v1) || !tshare_eq(s4, s1)) {
+    puts("FAIL mpcfault row4 output mismatch");
+    ok = 0;
+  }
+
+  /* Row 5: 3 cheaters (2 bad defenses + 1 equivocation evidence) -> |E| = 3 > t,
+   * identifiable quorum abort returning MPC_ERR_QUORUM and reporting all 3. */
+  mpcfault_set_init(&fs);
+  ok &= fault_expect("row5 bad defense 3",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[2].commit, z_round, 3, &cmsg2, &dmsg2, &adopted), MPC_ERR_DEFENSE);
+  ok &= fault_expect("row5 send bad defense 4",
+                     mpcfault_send_defense(&mpc_bnet[3], &dmsg5, dbody5, 14, z_round, 2, MPC_FAULT_SLOT_Z,
+                                           tshare_add(mpc_fdeals[3].share[MPC_FAULT_SLOT_Z][1], tshare_from_u64(1)),
+                                           mpc_fdeals[3].opening[MPC_FAULT_SLOT_Z][1]),
+                     MPC_OK);
+  ok &= fault_expect("row5 bad defense 4",
+                     mpcfault_judge(&fs, &r, mpc_fdeals[3].commit, z_round, 4, &cmsg3, &dmsg5, &adopted), MPC_ERR_DEFENSE);
+  ok &= fault_expect("row5 equiv 5", mpcfault_evidence_exclude(&fs, &r, &ev5), MPC_OK);
+  if (fs.mask != (uint8_t)((1u << 2) | (1u << 3) | (1u << 4)) || popcount5(fs.mask) != 3u) {
+    printf("FAIL mpcfault row5 exclude mask=%u count=%u\n", (unsigned)fs.mask, popcount5(fs.mask));
+    ok = 0;
+  }
+  ok &= fault_expect("row5 quorum abort", mpcfault_quorum(&fs, TSHARE_THRESHOLD), MPC_ERR_QUORUM);
+  ok &= fault_expect("row5 open_t abort", mpcfault_open_t(&s5, s_shares, &fs), MPC_ERR_QUORUM);
+  ok &= fault_expect("row5 open_2t abort", mpcfault_open_2t(&v5, r_shares, &fs), MPC_ERR_QUORUM);
+  ok &= fault_expect("row5 recover abort", mpcfault_recover_point(&v5, r_shares, &fs, 3), MPC_ERR_QUORUM);
+  ok &= fault_expect("row5 ceremony abort",
+                     fault_finish_ceremony(&v5, &s5, r_shares, s_shares, mpc_fdeals, &r, z_round, 500, &fs, drbg),
+                     MPC_ERR_QUORUM);
   return ok;
 }
 
@@ -3507,6 +4453,18 @@ int main(int argc, char **argv) {
   int ed = ed25519_regressions();
   if (ed) puts("ed25519 regressions: passed");
   ok &= ed;
+  int signer = ed25519_sign_regressions();
+  if (signer) puts("ed25519 sign regressions: passed");
+  ok &= signer;
+  int trans = mpctrans_regressions();
+  if (trans) puts("mpctrans regressions: passed");
+  ok &= trans;
+  int bcast = mpcbcast_regressions();
+  if (bcast) puts("mpcbcast regressions: passed");
+  ok &= bcast;
+  int fault = mpcfault_regressions();
+  if (fault) puts("mpcfault regressions: passed");
+  ok &= fault;
   int frost = frost_regressions();
   if (frost) puts("frost regressions: passed");
   ok &= frost;

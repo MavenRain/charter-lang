@@ -7,9 +7,9 @@ withdrawals as vouchers, and a constitution that amends itself. The host
 is TinyCC. The planned targets are Wasm (client, member node and public
 verifier), a ZK circuit IR and an FHE circuit IR.
 
-## Status (S6b)
+## Status (S8b)
 
-S1, S2a, S2b, S2c, S2d, S3, S4, S5, S6a and S6b are built. The front end has the leaf-lang surface. `langc fmt`
+S1, S2a, S2b, S2c, S2d, S3, S4, S5, S6a, S6b, S7, S8 and S8b are built. The front end has the leaf-lang surface. `langc fmt`
 prints the one canonical form, and `langc check --json` gives a JSON
 diagnostic with a fix hint and the counts parsed, typed and laws (the law
 definitions that type-check, as `k of m`). Rule R1 is enforced: a domain
@@ -117,6 +117,39 @@ epoch e to epoch e+1 (Q-S6-6 (c), Q-S6-19 (b), Q-S6-20 (a)): the members
 add a joint random r, the epoch e members decrypt m + r, and epoch e+1
 gets Enc(m + r) - Enc(r). There is no switch key.
 
+S7 adds the ZK circuit IR and native C Ligero prover (`src/front/zk.c`,
+`src/front/zkread.c`, `src/front/fr.c`, `src/front/ntt.c`,
+`src/front/merkle.c`, `src/front/lig.c`) across the four statement families
+(membership, ballots, shares, and MPC openings), the client Wasm module
+`build/tfhe-client.wasm`, and `make check-lig` (DONE 2026-11-20).
+
+S8 adds the Wasm Ligero verifier `build/lig-kernel.wasm`, the member node and
+public verifier module `build/charter-node.wasm`, recorded transcript tests
+(`test/nodetr.h`), and `make check-node` (DONE 2026-12-02; carried: 5c3 other
+4 FHE stages in `charter-node.wasm`, 5e long transcripts in `make check-node`
+to S10).
+
+S8b adds the protocol-level malicious-security layer over the S6b MPC
+(n 5, t 2; DONE 2026-12-03, USER ruling; historical S6b rows remain labeled
+semi-honest). It adds RFC 8032 Ed25519 signing (`src/front/ed25519.{h,c}`),
+an authenticated simulated message bus (`src/front/mpctrans.{h,c}`), signed
+echo / bounded Dolev-Strong broadcast with a per-round digest chain and
+commit-agree-reveal coin toss (`src/front/mpcbcast.{h,c}`), complaint/defense
+adjudication with equivocation exclusion, 1-round masked degree-2t share
+recovery and identifiable quorum abort (`src/front/mpcfault.{h,c}`), S7
+Ligero ZK relation hooks (`src/front/mpczk.{h,c}`), the malicious attack
+matrix (`test/mpcmaltool.c`, `make check-mpc-mal`), the migrated 2-epoch
+ceremony (`test/mpctool.c`, `make check-mpc`), and the security argument in
+`docs/MPC-SECURITY.md`. At the U6 close gate (D448, 4 GiB watcher):
+`make check-clang` passed with 0 warnings (9 targets), `make check-mpc-mal`
+passed (1048 checks, 0 FAIL, 98.15 s, peak 315264 KiB), `make check-mpc`
+passed (613.71 s, peak 1032896 KiB / 1.0 GiB), same-session A/B `make check`
+passed 4/4 (a1 422.93 / b1 404.74 s, a2 409.42 / b2 399.90 s; +4.49%/+2.38%
+accepted by USER ruling D449 under ruling (d); pbs 74.6..78.1 ms < 138 ms),
+and `wasm-validate` passed 3/3 unchanged (`0e867d23`, `b6e08269`, `7ddead25`).
+O10 is CLOSED 2026-12-03 (USER ruling D450) for the S8b scope only, subject
+to the explicit Non-Claims in `docs/MPC-SECURITY.md` Section 5 (items 1..7).
+
 ## When to reach for charter-lang
 
 | Task | charter-lang? |
@@ -126,8 +159,8 @@ gets Enc(m + r) - Enc(r). There is no switch key.
 | hash a value, make a Merkle root or a hash chain step, and verify a FROST signature, in `langc eval` and in Wasm | yes (S4) |
 | tally encrypted ballots and update encrypted credits under TFHE, in C and in Wasm | yes (S5) |
 | decrypt with a threshold of members | yes (S6a) |
-| make the epoch keys at enact | yes (S6b) |
-| prove membership and ballot well-formedness in a circuit | yes, PLANNED (S7) |
+| make the epoch keys at enact | yes (S6b semi-honest; S8b malicious-secure layer, O10 CLOSED for S8b scope) |
+| prove membership and ballot well-formedness in a circuit | yes (S7) |
 | verify a transcript as a member node or as a public verifier | yes (S8) |
 | an on-chain escrow on EVM | no: use escrow-lang |
 | general-purpose code, strings, clocks, payment on a rail | no: excluded (`docs/PLAN.md` 3.3) |
@@ -145,6 +178,9 @@ encoding and refusal code are documented in `src/wasm_kernel.h`.
   source.
 - `docs/PLAN.md`: rulings, the R1 reading, the base signature, the crypto
   layer, targets, laws, agent adoption, slices and questions.
+- `docs/MPC-SECURITY.md`: threat model, simulation sketch, 1-to-1
+  attack-to-gate-row matrix, and explicit Non-Claims for the S8b
+  malicious-security MPC protocol.
 - `AGENTS.md`: how an agent uses this repository.
 - `SPEC.md`, `formers/`, `probe/`, `docs/STATUS.md`, `docs/VALIDATION.md`,
   `docs/host/README.md`: the kit files. The slices fill them.
@@ -153,16 +189,24 @@ encoding and refusal code are documented in `src/wasm_kernel.h`.
 
 `make check` builds `build/langc` with tcc and runs the gate. The gate
 needs node, wasm-validate, wasm-objdump and wasm-interp.
-`make check-clang` compiles the same sources with clang and the repo
-flags. `make check-squash` builds `build/squashtool` with `cc -O2` and
-runs the full squash PBS rows and the tdec squash rows. It makes one
+`make check-clang` compiles the same sources (all 9 targets) with clang and
+the repo flags. `make check-squash` builds `build/squashtool` with `cc -O2`
+and runs the full squash PBS rows and the tdec squash rows. It makes one
 squash BSK (812 MB) and takes about 104 s on a quiet machine. It is not
 part of `make check` (Q-S6-13).
-`make check-mpc` builds `build/mpctool` with `cc -O2`. It makes two MPC
-key sets (epoch e and epoch e+1). It runs the S5 chain and the tdec rows
-under the MPC keys, then the re-encryption rows. It takes about 550 s to
-630 s at load average 7 to 8, and the peak memory is 0.94 GiB to
-1.13 GiB. It is not part of `make check` (Q-S6-17).
+`make check-mpc` builds `build/mpctool` with `cc -O2`. It runs the full
+2-epoch MPC keygen (epoch e and epoch e+1), the S5 chain, threshold
+decryption, and masked re-encryption over the S8b authenticated protocol
+(U5; U6 gate: 613.71 s, peak 1032896 KiB / 1.0 GiB). It is not part of
+`make check` (Q-S6-17).
+`make check-mpc-mal` builds `build/mpcmaltool` with `cc -O2` and runs the S8b
+malicious-security MPC attack matrix, S7 Ligero ZK protocol hooks across all
+6 statement families (`gtoss`, `gdeal`, `gbit`, `gopen`, `gword`, `gflood`),
+and 0/1/2/3-cheater E2E tests (U6 gate: 1048 checks, 0 FAIL, 98.15 s, peak
+315264 KiB). It is not part of `make check` (Q-S8b-7).
+`make check-lig` runs the S7 Ligero proof modes (`build/ligzk`), and
+`make check-node` runs Wasm Ligero verification over `build/lig-kernel.wasm`
+(neither is part of `make check`).
 
 ## License
 

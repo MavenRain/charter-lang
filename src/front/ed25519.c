@@ -458,3 +458,49 @@ int ed25519_verify(const uint8_t pk[ED25519_KEY_BYTES], const uint8_t *msg, size
   point_encode(right, &rhs);
   return bytes_equal(left, right, 32);
 }
+
+/* RFC 8032 5.1.5: h = SHA-512(seed), A = the clamped h[0..31], PREFIX = h[32..63]. */
+static void seed_expand(uint8_t a[32], uint8_t prefix[32], const uint8_t seed[ED25519_KEY_BYTES]) {
+  uint8_t h[SHA512_BYTES];
+  int i;
+  sha512(seed, ED25519_KEY_BYTES, h);
+  h[0] &= 248;
+  h[31] &= 127;
+  h[31] |= 64;
+  for (i = 0; i < 32; i++) {
+    a[i] = h[i];
+    prefix[i] = h[32 + i];
+  }
+}
+
+void ed25519_keypair(uint8_t pk[ED25519_KEY_BYTES], const uint8_t seed[ED25519_KEY_BYTES]) {
+  uint8_t a[32], prefix[32];
+  seed_expand(a, prefix, seed);
+  ed25519_base_mul(pk, a);
+}
+
+void ed25519_sign(uint8_t sig[ED25519_SIG_BYTES], const uint8_t seed[ED25519_KEY_BYTES],
+                  const uint8_t pk[ED25519_KEY_BYTES], const uint8_t *msg, size_t n) {
+  uint8_t a[32], prefix[32], h[SHA512_BYTES], r[32], k[32];
+  Sha512 s;
+  seed_expand(a, prefix, seed);
+  sha512_init(&s);
+  sha512_update(&s, prefix, 32);
+  sha512_update(&s, msg, n);
+  sha512_final(&s, h);
+  ed25519_scalar_reduce(r, h);
+  ed25519_base_mul(sig, r);
+  sha512_init(&s);
+  sha512_update(&s, sig, 32);
+  sha512_update(&s, pk, ED25519_KEY_BYTES);
+  sha512_update(&s, msg, n);
+  sha512_final(&s, h);
+  ed25519_scalar_reduce(k, h);
+  ed25519_scalar_mul(k, k, a);
+  ed25519_scalar_add(sig + 32, r, k);
+}
+
+int ed25519_key_ok(const uint8_t pk[ED25519_KEY_BYTES]) {
+  Point a;
+  return point_decode(&a, pk) && !point_small_order(&a);
+}

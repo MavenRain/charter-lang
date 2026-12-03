@@ -7,7 +7,7 @@ encrypted ballots, a threshold verdict, credits under FHE, withdrawals as
 vouchers and a constitution that amends itself. Do not use it for an
 on-chain escrow (use escrow-lang) or for general-purpose code.
 
-## Status (S6b)
+## Status (S8b)
 
 Built: the tcc-wasm kit pipeline (parse, check, IR, Wasm, differential);
 the leaf-lang surface; `langc fmt` with one canonical form per operation;
@@ -68,10 +68,39 @@ openings into the KSK, BSK, pk, cast KSK and squash BSK; the S5 chain and
 the threshold decryption under the MPC keys (Q-S6-18); the masked
 re-encryption from epoch e to epoch e+1 (Q-S6-6 (c), Q-S6-19 (b),
 Q-S6-20 (a)); `make check-mpc` (Q-S6-17).
+S7: the ZK circuit IR and native C Ligero prover (`src/front/zk.c`,
+`zkread.c`, `fr.c`, `ntt.c`, `merkle.c`, `lig.c`) across membership, ballots,
+shares, and MPC openings; `build/tfhe-client.wasm`; `make check-lig`
+(DONE 2026-11-20).
+S8: the Wasm Ligero verifier `build/lig-kernel.wasm` and member node / public
+verifier `build/charter-node.wasm`; recorded transcript tests in
+`test/nodetr.h`; `make check-node` (DONE 2026-12-02; carried: 5c3 other 4 FHE
+stages in `charter-node.wasm`, 5e long transcripts in `make check-node` to
+S10).
+S8b: protocol-level malicious-security layer over the S6b MPC (DONE
+2026-12-03, USER ruling; historical S6b rows remain semi-honest): RFC 8032
+Ed25519 signer (`src/front/ed25519.{h,c}`), authenticated simulated transport
+(`src/front/mpctrans.{h,c}`), echo / bounded Dolev-Strong broadcast with
+digest chain and commit-agree-reveal coin toss (`src/front/mpcbcast.{h,c}`),
+complaint/defense + equivocation exclusion + masked degree-2t recovery +
+quorum abort (`src/front/mpcfault.{h,c}`), S7 Ligero ZK protocol hooks
+(`src/front/mpczk.{h,c}`), full attack matrix (`make check-mpc-mal`,
+`build/mpcmaltool`), migrated 2-epoch ceremony (`make check-mpc`,
+`build/mpctool`), and security argument (`docs/MPC-SECURITY.md`). U6 close
+gate (D448, D449): `check-clang` 0 warnings (9 targets), `check-mpc-mal`
+1048 checks 0 FAIL (98.15 s, peak 315264 KiB), `check-mpc` passed (613.71 s,
+peak 1032896 KiB / 1.0 GiB), A/B `make check` 4/4 EXIT 0 (a1 422.93 / b1
+404.74 s, a2 409.42 / b2 399.90 s; +4.49%/+2.38% accepted D449; pbs < 138 ms),
+`wasm-validate` 3/3 unchanged. O10 CLOSED 2026-12-03 (USER ruling D450) for
+S8b scope only, referencing `docs/MPC-SECURITY.md` Section 5 Non-Claims.
 
-Planned (`docs/PLAN.md` sections 7 and 9). Do not cite these as built:
-- malicious security for the S6b MPC (O10, it needs the S7 proofs).
-- the honest-signer part of Prop 3.4 (S8).
+Planned or out of scope (`docs/PLAN.md` sections 7, 9, 10 and
+`docs/MPC-SECURITY.md` Section 5). Do not cite these as built:
+- the S8b Non-Claims in `docs/MPC-SECURITY.md` Section 5 (real OS network,
+  side-channel hardening, per-coefficient full-ceremony Ligero, mechanized
+  proof, FROST DKG, honest-entropy proof / GOD coin toss).
+- carried S8 items: 5c3 (the other 4 FHE stages in `charter-node.wasm`) and
+  5e (long transcripts in `make check-node`, carried to S10).
 - the general proofs of Invariant I and Conservation (open).
 - `skills/charter-lang/SKILL.md` with 3 to 5 graded examples (S9).
 - `langc mcp`, an MCP server in C that tcc builds (S9).
@@ -80,6 +109,14 @@ Planned (`docs/PLAN.md` sections 7 and 9). Do not cite these as built:
 ## Commands that work now
 
 - `make check`: build `build/langc` with tcc and run the gate.
+- `make check-clang`: compile all 9 C targets with clang and repo flags.
+- `make check-mpc-mal`: build `build/mpcmaltool` (`cc -O2`) and run the S8b
+  malicious-security MPC attack matrix and S7 Ligero ZK hooks (not in
+  `make check`, Q-S8b-7).
+- `make check-mpc`: build `build/mpctool` (`cc -O2`) and run the 2-epoch MPC
+  ceremony over the S8b protocol (not in `make check`, Q-S6-17).
+- `make check-squash`, `make check-lig`, `make check-node`: standalone heavy
+  gates (not in `make check`).
 - `build/langc check PROG`: check a program.
 - `build/langc check --json PROG`: the same check, with JSON diagnostics
   and a progress line.
