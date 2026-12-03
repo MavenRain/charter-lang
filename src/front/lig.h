@@ -179,4 +179,11 @@ void lig_proof_free(LigProof *p);
 LigErr lig_verify(const ZkCircuit *c, const ZkFr *input, uint32_t inputs, const ZkFr *output, uint32_t outputs,
                   const uint8_t *proof, size_t count);
 
+/* The test hooks (S8 U2, D206): the static challenge, circuit_digest and
+   columns of lig.c under these names, for the tests (test/ligtool.c). A
+   seed is 64 bytes (a SHA-512 digest). */
+ZkFr lig_challenge(const uint8_t seed[64], uint8_t dom, uint64_t at);
+void lig_circuit_digest(const ZkCircuit *c, uint8_t d[64]);
+LigErr lig_columns(const uint8_t seed[64], const LigParams *p, uint32_t *idx);
+
 #endif

@@ -236,7 +236,8 @@ static void append_word(char *text, size_t size, uint64_t w) {
 
 /* Runs ENTRY of the kernel module on the N words ARGS; it must print the M
  * words WANT. */
-static int kernel_case(const char *entry, const uint64_t *args, size_t n, const uint64_t *want, size_t m) {
+static int module_case(const char *module, const char *entry, const uint64_t *args, size_t n,
+                       const uint64_t *want, size_t m) {
   char words[1024] = {0};
   char expect[512] = {0};
   char command[2048];
@@ -245,8 +246,48 @@ static int kernel_case(const char *entry, const uint64_t *args, size_t n, const 
   for (i = 0; i < m; i++) append_word(expect, sizeof expect, want[i]);
   strcat(expect, "\n");
   snprintf(command, sizeof command,
-           "node test/run-wasm.mjs --words build/p2-kernel.wasm %s %s >build/review-stream.out 2>&1", entry, words);
+           "node test/run-wasm.mjs --words %s %s %s >build/review-stream.out 2>&1", module, entry, words);
   return wasm_case(command, expect);
+}
+
+static int kernel_case(const char *entry, const uint64_t *args, size_t n, const uint64_t *want, size_t m) {
+  return module_case("build/p2-kernel.wasm", entry, args, n, want, m);
+}
+
+/* The node module rows (S8 U4, D311 step 3, D318): chainZero and chainStep of
+ * build/charter-node.wasm must print the words of `langc eval --words`
+ * (test/eval/words.txt rows wZero and wStep). */
+static int node_rows(void) {
+  static const uint64_t zero_args[1] = {0};
+  static const uint64_t zero_want[FR_WORDS] = {11769310338994659453ull, 18255806094016761155ull,
+                                               10047369145702573389ull, 2706852425548109427ull};
+  static const uint64_t step_args[21] = {1ull,
+                                         11769310338994659453ull,
+                                         18255806094016761155ull,
+                                         10047369145702573389ull,
+                                         2706852425548109427ull,
+                                         1ull,
+                                         2ull,
+                                         3ull,
+                                         4ull,
+                                         5ull,
+                                         6ull,
+                                         7ull,
+                                         8ull,
+                                         8263085806957319909ull,
+                                         9980661223678707344ull,
+                                         8420013557294270340ull,
+                                         6125257380287509464ull,
+                                         12410693037381040223ull,
+                                         7761101958403399366ull,
+                                         2647654072793258962ull,
+                                         797271885476876645ull};
+  static const uint64_t step_want[FR_WORDS] = {6389223527476267107ull, 13678029979556637972ull,
+                                               17164061114558131921ull, 274492111263904599ull};
+  /* The check rows (step 4b, D326) are in test/ligtool.c (node_check_rows): the
+     entry check needs a proof and a signature, and ligtool makes them. */
+  return module_case("build/charter-node.wasm", "chainZero", zero_args, 1, zero_want, FR_WORDS) &
+         module_case("build/charter-node.wasm", "chainStep", step_args, 21, step_want, FR_WORDS);
 }
 
 /* The FIPS 180-4 SHA-512 examples: one block, the empty message, two
@@ -331,6 +372,7 @@ static int kernel_regressions(void) {
   want[1] = ops[0] & ops[1];
   want[2] = (ops[0] >> ops[2]) | (ops[0] << (64u - ops[2]));
   ok &= kernel_case("ops", ops, 3, want, 3);
+  ok &= node_rows();
   for (i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)(i * 37u + 11u);
   for (c = 0; c < 3; c++) ok &= sha512_kernel_case((const uint8_t *)sha512_texts[c], strlen(sha512_texts[c]));
   for (c = 0; c < 5; c++) ok &= sha512_kernel_case(bytes, edges[c]);
@@ -1892,6 +1934,21 @@ static int tfhe_client_write(const char *path) {
   return module != NULL && fclose(module) == 0 && ok;
 }
 
+/* Writes the Ligero kernel test module of src/wasm.c to PATH (S8 U1, D168:
+   the words source of the wasm kernel rows of test/ligtool.c). */
+static int lig_kernel_write(const char *path) {
+  FILE *module = fopen(path, "wb");
+  int ok = module != NULL && wasm_write_lig_test(module, stderr);
+  return module != NULL && fclose(module) == 0 && ok;
+}
+
+/* Writes the node module of src/wasm.c to PATH (S8 U4, D311 step 2). */
+static int node_write(const char *path) {
+  FILE *module = fopen(path, "wb");
+  int ok = module != NULL && wasm_write_node(module, stderr);
+  return module != NULL && fclose(module) == 0 && ok;
+}
+
 /* S5 U5c (W2): the node module with the casting KSK at WASM_TFHE_KSK (in
    place of the compute KSK) and the BSK after it: expand j = 0, 1, 15 and
    the cast (the pbs entry, the identity LUT) of j = 0, 15 give the C words,
@@ -3421,6 +3478,9 @@ int main(int argc, char **argv) {
   int ok = 1;
   if (argc == 3 && strcmp(argv[1], "--tfhe-wasm") == 0) return tfhe_wasm_write(argv[2]) ? 0 : 1;
   if (argc == 3 && strcmp(argv[1], "--tfhe-client") == 0) return tfhe_client_write(argv[2]) ? 0 : 1;
+  if (argc == 3 && strcmp(argv[1], "--lig-kernel") == 0) return lig_kernel_write(argv[2]) ? 0 : 1;
+  if (argc == 3 && strcmp(argv[1], "--node") == 0) return node_write(argv[2]) ? 0 : 1;
+  if (argc == 2 && strcmp(argv[1], "--node-rows") == 0) return node_rows() ? 0 : 1;
   int hashed = poseidon2_regressions();
   if (hashed) puts("poseidon2 regressions: passed");
   ok &= hashed;

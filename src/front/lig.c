@@ -927,3 +927,17 @@ LigErr lig_verify(const ZkCircuit *c, const ZkFr *input, uint32_t inputs, const 
   verifier_free(&v);
   return e;
 }
+
+/* The test hooks (S8 U2, D206, lig.h): the bodies stay in the static
+   functions. */
+ZkFr lig_challenge(const uint8_t seed[SHA512_BYTES], uint8_t dom, uint64_t at) {
+  return challenge(seed, dom, at);
+}
+
+void lig_circuit_digest(const ZkCircuit *c, uint8_t d[SHA512_BYTES]) {
+  circuit_digest(c, d);
+}
+
+LigErr lig_columns(const uint8_t seed[SHA512_BYTES], const LigParams *p, uint32_t *idx) {
+  return columns(seed, p, idx);
+}

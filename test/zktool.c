@@ -20,6 +20,7 @@
 #include "front/zkread.h"
 #ifdef ZK_LIG
 #include "front/lig.h"
+#include "wkframe.h"
 #endif
 
 static int fails;
@@ -437,6 +438,145 @@ static int lig_bound(const ZkCircuit *c, const ZkWitness *w, const LigProof *p) 
   return ok;
 }
 
+/* The fixture mode (S8 U3, D295): when lig_fix_path is not NULL, the next
+ * accepted lig row writes its circuit, its public values and its proof bytes
+ * to that path (fixture_mode, make lig-fixture), sets lig_fix_done and sets
+ * lig_fix_path to NULL. */
+static const char *lig_fix_path;
+static int lig_fix_done;
+
+/* The 4 words of the element E on one line (2 limbs in each word, the low
+ * limb first; the low word first). */
+static void lig_fix_fr(FILE *f, const ZkFr *e) {
+  unsigned j;
+  for (j = 0; j < 4; j++)
+    fprintf(f, "%s%llu", j == 0 ? "" : " ",
+            (unsigned long long)((uint64_t)e->limb[2 * j] | (uint64_t)e->limb[2 * j + 1] << 32));
+  fputc('\n', f);
+}
+
+/* The file PATH: "lig fixture 1 gopenksk", "circuit INPUTS WEIGHTS OUTPUTS
+ * VALS INSTRS CODECOUNT", the code words (16 on a line), "input" and one line
+ * for each input, "output" and one line for each output, "proof BYTECOUNT"
+ * and the hex of the bytes (64 on a line), "end". 1 when the file is written. */
+static int lig_fix_write(const char *path, const ZkCircuit *c, const ZkWitness *w, const LigProof *p) {
+  FILE *f = fopen(path, "w");
+  size_t i;
+  if (f == NULL) return 0;
+  fprintf(f, "lig fixture 1 gopenksk\ncircuit %u %u %u %u %u %lu\n", (unsigned)c->inputs, (unsigned)c->weights,
+          (unsigned)c->outputs, (unsigned)c->vals, (unsigned)c->instrs, (unsigned long)c->code.count);
+  for (i = 0; i < c->code.count; i++)
+    fprintf(f, "%u%c", (unsigned)c->code.word[i], i % 16 == 15 || i + 1 == c->code.count ? '\n' : ' ');
+  fputs("input\n", f);
+  for (i = 0; i < c->inputs; i++) lig_fix_fr(f, &w->input[i]);
+  fputs("output\n", f);
+  for (i = 0; i < c->outputs; i++) lig_fix_fr(f, &w->output[i]);
+  fprintf(f, "proof %lu\n", (unsigned long)p->count);
+  for (i = 0; i < p->count; i++)
+    fprintf(f, "%02x%s", (unsigned)p->byte[i], i % 64 == 63 || i + 1 == p->count ? "\n" : "");
+  fputs("end\n", f);
+  return fclose(f) == 0;
+}
+
+/* The node mode (S8 U3, D274, D295; zktool node SET, make check-node): when
+ * lig_node is 1, each lig row with a proof writes the verify frame of the
+ * proof (wk_vhead_core of test/wkframe.h) to build/ligzk-node-in.txt, runs the
+ * Wasm verify of build/lig-kernel.wasm (node test/run-wasm.mjs) and checks
+ * that the Wasm code is the lig_verify code. When lig_node_classes is 1, the
+ * first accepted row also gives one refused proof for each verify_run class
+ * (7 count - 1; 8 the last byte, a Merkle sibling byte, xor 1; 9 to 13 the 5
+ * bent proofs of wk_verify_lines in test/ligtool.c): the lig_verify code and
+ * the Wasm code must be the class code. */
+enum { LIG_NODE_MAX = 8 };
+static int lig_node, lig_node_classes, lig_node_class_done;
+static uint32_t lig_node_count, lig_node_same, lig_node_skip;
+/* Q-S8-11: a proof above log k 14 does not go to Wasm (the kernel memory max is
+ * 16384 pages, 1 GiB; the Wasm verify of the pke finish proof, log k 15, traps). */
+#define LIG_NODE_LOG_K_MAX 14u
+
+/* Writes the frames of the N proofs Q of C (params S, the public values of
+ * W), runs node and gives the Wasm codes in GOT. 1 when node gives N codes. */
+static int lig_node_run(const ZkCircuit *c, const ZkWitness *w, const LigParams *s, const LigProof *q, unsigned n,
+                        unsigned got[LIG_NODE_MAX]) {
+  FILE *in = fopen("build/ligzk-node-in.txt", "w"), *out = NULL;
+  unsigned long long code = 0;
+  unsigned i;
+  int ok;
+  if (in == NULL) return 0;
+  for (i = 0; i < n; i++) wk_vhead_core(in, "verify", c, s, w->input, w->output, q[i].byte, q[i].count);
+  fputs("\n", in);
+  ok = fclose(in) == 0 &&
+       system("node test/run-wasm.mjs --words build/lig-kernel.wasm - <build/ligzk-node-in.txt "
+              ">build/ligzk-node-out.txt 2>&1") == 0;
+  out = ok ? fopen("build/ligzk-node-out.txt", "r") : NULL;
+  ok = out != NULL;
+  for (i = 0; i < n && ok; i++) {
+    ok = fscanf(out, "%llu", &code) == 1 && getc(out) == '\n';
+    got[i] = (unsigned)code;
+  }
+  if (out != NULL) fclose(out);
+  return ok;
+}
+
+/* The node rows of the proof PR of C (params S, seed SEED) after lig_verify
+ * gave V; SAT: an accepted row. One stdout row; a false row is a FAIL row. */
+static void lig_node_rows(const ZkCircuit *c, const ZkWitness *w, const LigParams *s, const LigProof *pr,
+                          const uint8_t seed[LIG_SEED_BYTES], LigErr v, int sat) {
+  static const unsigned want[LIG_NODE_MAX] = {0u, 7u, 8u, 9u, 10u, 11u, 12u, 13u};
+  const uint32_t k = 1u << s->log_k;
+  const uint32_t at[5] = {0u, k, k + 1u, 3u * k, 4u * k};
+  const ZkFr one = zk_fr_u64(1);
+  const ZkFr zero = zk_fr_u64(0);
+  const ZkFr pair[2] = {zk_fr_sub(&zero, &one), one};
+  const LigBend b[5] = {{&at[0], &one, 1, NULL}, {&at[1], &one, 1, NULL}, {&at[2], &one, 1, NULL},
+                        {&at[3], &one, 1, NULL}, {&at[3], pair, 2, NULL}};
+  const int cls = lig_node_classes && sat && !lig_node_class_done && pr->count != 0;
+  const unsigned n = cls ? (unsigned)LIG_NODE_MAX : 1u;
+  LigProof q[LIG_NODE_MAX];
+  unsigned nat[LIG_NODE_MAX], got[LIG_NODE_MAX], i, same = 0;
+  int ok = 1, run, good;
+  if (s->log_k > LIG_NODE_LOG_K_MAX) {
+    lig_node_skip += 1u;
+    printf("lig %u node skip: log k %u, above the Wasm cap %u (Q-S8-11)\n", (unsigned)lig_count,
+           (unsigned)s->log_k, LIG_NODE_LOG_K_MAX);
+    return;
+  }
+  memset(q, 0, sizeof q);
+  memset(nat, 0, sizeof nat);
+  memset(got, 0, sizeof got);
+  q[0] = *pr;
+  nat[0] = (unsigned)v;
+  if (cls) {
+    q[1].byte = pr->byte;
+    q[1].count = pr->count - 1;
+    q[2].byte = malloc(pr->count);
+    ok = q[2].byte != NULL;
+    if (ok) {
+      memcpy(q[2].byte, pr->byte, pr->count);
+      q[2].byte[pr->count - 1] = (uint8_t)(q[2].byte[pr->count - 1] ^ 1u);
+      q[2].count = pr->count;
+    }
+    for (i = 0; i < 5 && ok; i++) ok = lig_prove_bent(c, w, seed, NULL, 0, &b[i], &q[3 + i]) == LIG_OK;
+    for (i = 1; i < LIG_NODE_MAX && ok; i++)
+      nat[i] = (unsigned)lig_verify(c, w->input, c->inputs, w->output, c->outputs, q[i].byte, q[i].count);
+    lig_node_class_done = ok;
+  }
+  run = ok && lig_node_run(c, w, s, q, n, got);
+  for (i = 0; i < n; i++) {
+    good = run && got[i] == nat[i] && (i == 0 || nat[i] == want[i]);
+    same += good ? 1u : 0u;
+    if (!good)
+      printf("lig %u node frame %u: wasm %u native %u want %u\n", (unsigned)lig_count, i, got[i], nat[i],
+             i == 0 ? nat[0] : want[i]);
+  }
+  free(q[2].byte);
+  for (i = 3; i < LIG_NODE_MAX; i++) lig_proof_free(&q[i]);
+  lig_node_count += n;
+  lig_node_same += same;
+  printf("lig %u node frames %u wasm = native %u %s\n", (unsigned)lig_count, n, same, same == n ? "ok" : "FAIL");
+  check(same == n, "lig node: the Wasm verify code is the lig_verify code");
+}
+
 static ZkErr lig_hook(const char *what, const ZkCircuit *c, const ZkWitness *w, ZkErr e) {
   const int sat = e == ZK_OK;
   uint8_t seed[LIG_SEED_BYTES];
@@ -469,6 +609,12 @@ static ZkErr lig_hook(const char *what, const ZkCircuit *c, const ZkWitness *w, 
          (unsigned long)pr.count, (double)(t1 - t0) / CLOCKS_PER_SEC, (double)(t2 - t1) / CLOCKS_PER_SEC,
          sat ? "accept" : "refuse", ok ? "ok" : "FAIL");
   check(ok, "lig row of a gadget");
+  if (lig_fix_path != NULL && sat && ok) {
+    lig_fix_done = lig_fix_write(lig_fix_path, c, w, &pr);
+    check(lig_fix_done, "lig fixture: the file is written");
+    lig_fix_path = NULL;
+  }
+  if (lig_node && pr.count != 0) lig_node_rows(c, w, &p, &pr, seed, v, sat);
   lig_proof_free(&pr);
   return e;
 }
@@ -4849,6 +4995,51 @@ static int client_rows(void) {
   return fails != 0;
 }
 
+#ifdef ZK_LIG
+/* zktool fixture PATH (S8 U3, D295; make lig-fixture): the first accepted lig
+   row of gopen (the KSK family, keys 0; seed 1 in a fresh run) writes PATH,
+   the gopenksk fixture of the wasm kernel rows of ligtool. rc 0 when gopen
+   gives ZK_OK and PATH is written. */
+static int fixture_mode(const char *path) {
+  lig_fix_path = path;
+  lig_fix_done = 0;
+  if (gopen(ZK_GOPEN_KSK, 0) != ZK_OK || !lig_fix_done || fails != 0) {
+    fprintf(stderr, "zktool fixture: %s is not written\n", path);
+    return 1;
+  }
+  printf("zktool fixture: %s written\n", path);
+  return 0;
+}
+#endif
+
+#ifdef ZK_LIG
+/* zktool node SET (S8 U3, D274, D295; make check-node): the rows of SET
+   (member, full, pke, split, keygen or client; classes = gopen of the KSK
+   family, keys 0, with lig_node_classes) with lig_node: each lig proof also
+   goes through the Wasm verify (log k 14 at most; a larger proof is a skip
+   row, Q-S8-11). rc 0 when the rows pass, each proof gives the
+   native code in Wasm and (classes) the class proofs were made. */
+static int node_mode(const char *set) {
+  static const char *const name[7] = {"member", "full", "pke", "split", "keygen", "client", "classes"};
+  static int (*const run[6])(void) = {member_rows, full_rows, pke_rows, split_rows, keygen_rows, client_rows};
+  unsigned i = 0;
+  int rc;
+  while (i < 7 && strcmp(set, name[i]) != 0) i++;
+  if (i == 7) {
+    fprintf(stderr, "zktool node: SET is member, full, pke, split, keygen, client or classes\n");
+    return 2;
+  }
+  lig_node = 1;
+  lig_node_classes = i == 6;
+  rc = i < 6 ? run[i]() : gopen(ZK_GOPEN_KSK, 0) != ZK_OK;
+  rc = rc || fails != 0 || lig_node_count == 0 || lig_node_same != lig_node_count ||
+       (i == 6 && !lig_node_class_done);
+  printf("zktool node %s: proofs %u, wasm = native %u, skipped %u: %s\n", set,
+         (unsigned)lig_node_count, (unsigned)lig_node_same, (unsigned)lig_node_skip, rc ? "FAIL" : "passed");
+  return rc;
+}
+#endif
+
 int main(int argc, char **argv) {
   if (argc == 1) return rows();
   if (argc == 2 && strcmp(argv[1], "client") == 0) return client_rows();
@@ -4862,8 +5053,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "keygen") == 0) return keygen_rows();
   if (argc == 2 && strcmp(argv[1], "cases") == 0) return cases_rows();
   if (argc == 4 && strcmp(argv[1], "case") == 0) return case_one(argv[2], argv[3]);
+#ifdef ZK_LIG
+  if (argc == 3 && strcmp(argv[1], "fixture") == 0) return fixture_mode(argv[2]);
+  if (argc == 3 && strcmp(argv[1], "node") == 0) return node_mode(argv[2]);
+#endif
   fprintf(stderr, "usage: zktool | zktool smoke X Y W | zktool bad KIND | zktool circuit NAME | zktool member | "
                   "zktool full | zktool pke | zktool split | zktool keygen | zktool cases | zktool case NAME ARG | "
-                  "zktool client\n");
+                  "zktool client | zktool fixture PATH | zktool node SET\n");
   return 2;
 }

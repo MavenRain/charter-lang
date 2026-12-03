@@ -128,9 +128,15 @@ gets Enc(m + r) - Enc(r). There is no switch key.
 | decrypt with a threshold of members | yes (S6a) |
 | make the epoch keys at enact | yes (S6b) |
 | prove membership and ballot well-formedness in a circuit | yes, PLANNED (S7) |
-| verify a transcript as a member node or as a public verifier | yes, PLANNED (S8) |
+| verify a transcript as a member node or as a public verifier | yes (S8) |
 | an on-chain escrow on EVM | no: use escrow-lang |
 | general-purpose code, strings, clocks, payment on a rail | no: excluded (`docs/PLAN.md` 3.3) |
+
+The S8 Wasm verifier takes an approved circuit registry from the host.
+Load the registry into the module's memory and pass its byte address to
+`check(n, registry)` or `node_check(vk, ek, t, n, proofs, out, registry)`.
+Use trusted configuration for the registry. The memory range, entry
+encoding and refusal code are documented in `src/wasm_kernel.h`.
 
 ## Files
 

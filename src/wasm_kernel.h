@@ -36,4 +36,24 @@ int wasm_write_tfhe_test(FILE *out, FILE *err);
  * pk_a 2048, pk_b 2048, m 16) -> (mask 2048, body 16), the tfhe_pke_encrypt
  * of a fresh DRBG of the seed. Returns 0 on a write error. */
 int wasm_write_tfhe_client(FILE *out, FILE *err);
+/* S8 U1 (D168): writes the Ligero kernel test module with the Fr kernel
+ * (reduce, mul, add), the kernel sub, one stream entry and `memory`:
+ * - frsub (a 4 words, b 4 words; low word first, canonical) -> the 4 words
+ *   of a - b mod r (zk_fr_sub).
+ * Returns 0 on a write error. */
+int wasm_write_lig_test(FILE *out, FILE *err);
+/* Host registry placement for the node module. Each entry contains eight
+ * little-endian u64s (log_k, rows, l, n, vrows, trows, inputs, outputs)
+ * followed by the 64-byte SHA-512 circuit digest. The host writes entries
+ * indexed by kind - FHE_THETA before invoking either verifier. */
+enum { WASM_NODE_REGISTRY = 0x600000, WASM_NODE_REGISTRY_BYTES = 128 };
+/* Writes the node module. The verification exports are check(n, registry)
+ * and node_check(vk, ek, t, n, proofs, out, registry). The host passes a
+ * byte address in [WASM_NODE_REGISTRY, WASM_TFHE_KSK) for the complete
+ * registry. The registry must come from trusted configuration outside the
+ * transcript. Keep the transcript and its output area below 4 MiB when
+ * copying data into Wasm memory. A circuit registry refusal sets status
+ * code 20 in the check result block or the node_check return value. The
+ * writer returns 0 on a write error. */
+int wasm_write_node(FILE *out, FILE *err);
 #endif
