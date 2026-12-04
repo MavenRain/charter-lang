@@ -19,6 +19,9 @@ void fmt_text_init(FmtText *out, Arena *arena);
 /* Appends the canonical text of one declaration. No newline after the last
    line. */
 void fmt_decl(FmtText *out, const Decl *decl);
+/* Appends the canonical text of the type TERM on one line (`langc mcp`,
+   S9 U3, D461). */
+void fmt_term_text(FmtText *out, const Term *term);
 /* Appends region I of the canonical text: a blank line when I > 0, the
    comments from *NEXT_COMMENT up to the last line of declaration I (each on
    its own line), the declaration and a newline. Moves *NEXT_COMMENT past

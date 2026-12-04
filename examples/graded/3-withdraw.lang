@@ -1,0 +1,11 @@
+-- Graded example 3: withdraw the full credit of a. The amount leaves the
+-- credit of a, and the voucher (a, n, i) goes to the output.
+creditOf : (M : CMon) → (a : Address) → (s : St M) → cmCarrier M
+creditOf M a s = ledgerGet M (stCredit M s) a
+
+withdrawAll : (M : CMon) → (a : Address) → (s : St M) → T M (St M)
+withdrawAll M a s = runWithdraw M a (creditOf M a s) s
+
+-- The state after a step, or the old state when the step stops.
+afterOr : (M : CMon) → (s : St M) → (t : T M (St M)) → St M
+afterOr M s t = option s (λ (p : St M × FreeMon (Voucher M)) → witness p) t

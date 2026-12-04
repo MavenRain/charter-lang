@@ -1,0 +1,18 @@
+-- Graded example 2: a ballot vector and its tally (Def 2.2). none is bot.
+-- tauE counts each decision, and refl proves the counts by normalization.
+ballots : FreeMon (Option DecE)
+ballots = fmCons (Option DecE) (some decRelease) (fmCons (Option DecE) (some decRelease) (fmCons (Option DecE) none (fmNil (Option DecE))))
+
+releases : ℕ
+releases = tallyRelease (fmLength (Option DecE) ballots) (tauE ballots)
+
+releasesTwo : Eq ℕ releases 2
+releasesTwo = refl
+
+bots : Eq ℕ (tallyBot (fmLength (Option DecE) ballots) (tauE ballots)) 1
+bots = refl
+
+-- The member m votes Release on claim u. A member that is not in the
+-- constitution or an unknown claim gives tNone.
+voteRelease : (M : CMon) → (m : Address) → (u : ℕ) → (s : St M) → T M (St M)
+voteRelease M m u s = runVote M m u (voteE decRelease) s

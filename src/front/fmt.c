@@ -201,6 +201,10 @@ void fmt_decl(FmtText *out, const Decl *decl) {
   }
 }
 
+void fmt_term_text(FmtText *out, const Term *term) {
+  put_term(out, term, LEVEL_BINDER);
+}
+
 static void put_comment(FmtText *out, const Comment *c) {
   put_bytes(out, c->text, c->len);
   put_str(out, "\n");

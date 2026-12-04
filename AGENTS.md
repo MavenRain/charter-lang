@@ -5,9 +5,13 @@
 Use charter-lang for an escrow that a member set governs off chain:
 encrypted ballots, a threshold verdict, credits under FHE, withdrawals as
 vouchers and a constitution that amends itself. Do not use it for an
-on-chain escrow (use escrow-lang) or for general-purpose code.
+on-chain escrow (use escrow-lang) or for general-purpose code. Read
+`skills/charter-lang/SKILL.md` and `skills/charter-lang/grammar-card.md`
+first when writing or editing programs, starting from `examples/graded/`.
+An MCP client starts `build/langc mcp` on stdio (tools `check`, `fmt`,
+`list-base`, `show-law`).
 
-## Status (S8b)
+## Status (S9)
 
 Built: the tcc-wasm kit pipeline (parse, check, IR, Wasm, differential);
 the leaf-lang surface; `langc fmt` with one canonical form per operation;
@@ -93,6 +97,22 @@ peak 1032896 KiB / 1.0 GiB), A/B `make check` 4/4 EXIT 0 (a1 422.93 / b1
 404.74 s, a2 409.42 / b2 399.90 s; +4.49%/+2.38% accepted D449; pbs < 138 ms),
 `wasm-validate` 3/3 unchanged. O10 CLOSED 2026-12-03 (USER ruling D450) for
 S8b scope only, referencing `docs/MPC-SECURITY.md` Section 5 Non-Claims.
+S9: agent adoption deliverables (DONE 2026-12-04, U1..U6): U1 re-gate of S8b
+commit `63f415d8` / tree `86183480` PASS (`make check-mpc-mal` 1052 checks,
+`make check-mpc`, `make check`); five graded examples in `examples/graded/`
+(4 valid + 1 refused + `expect.txt`) and `skills/charter-lang/{SKILL.md,
+grammar-card.md}`; stdio JSON-RPC 2.0 MCP server `langc mcp` (`src/mcp.{h,c}`,
+tools `check`, `fmt`, `list-base`, `show-law`); C MCP harness `test/mcptool.c`
+and `test/mcp/{requests,responses}.jsonl` (`mcp: 33 checked`); offline proxy
+token counter `test/tokcount.c`, `docs/TOKEN-BASELINE.md`, and
+`docs/token-baseline/{escrow-task.lang,escrow_task.py,escrow_task.rs}` (642 vs
+1700 tokens, ratio 2.65 half up); 11/11 mutants killed across U2/U4/U5. U6
+close gate + ruling (d) close A/B (D469): `check-clang` 0 warnings (11
+targets), A/B `make check` 4/4 EXIT 0 (A 78 lines, B 72 lines; a1 545.69 / b1
+570.82 s, -4.40%; a2 493.28 / b2 625.76 s, -21.17%; pbs 80.5..98.0 ms < 138
+ms; peak <= 494352 KiB < 4 GiB), `wasm-validate` 3/3 unchanged. O7 CLOSED
+2026-12-04 per Q-S9-6 (a); O6 stays OPEN; 5c3 and 5e stay carried to S10
+(Q-S9-8).
 
 Planned or out of scope (`docs/PLAN.md` sections 7, 9, 10 and
 `docs/MPC-SECURITY.md` Section 5). Do not cite these as built:
@@ -102,14 +122,11 @@ Planned or out of scope (`docs/PLAN.md` sections 7, 9, 10 and
 - carried S8 items: 5c3 (the other 4 FHE stages in `charter-node.wasm`) and
   5e (long transcripts in `make check-node`, carried to S10).
 - the general proofs of Invariant I and Conservation (open).
-- `skills/charter-lang/SKILL.md` with 3 to 5 graded examples (S9).
-- `langc mcp`, an MCP server in C that tcc builds (S9).
-- `docs/TOKEN-BASELINE.md`, token counts against Python and Rust (S9).
 
 ## Commands that work now
 
 - `make check`: build `build/langc` with tcc and run the gate.
-- `make check-clang`: compile all 9 C targets with clang and repo flags.
+- `make check-clang`: compile all 11 C targets with clang and repo flags.
 - `make check-mpc-mal`: build `build/mpcmaltool` (`cc -O2`) and run the S8b
   malicious-security MPC attack matrix and S7 Ligero ZK hooks (not in
   `make check`, Q-S8b-7).
@@ -126,6 +143,13 @@ Planned or out of scope (`docs/PLAN.md` sections 7, 9, 10 and
   entry names.
 - `build/langc build PROG -o OUT`: write the Wasm module.
 - `build/langc fhe N`: print the FHE circuit table at N ballots (1 to 8).
+- `build/langc mcp`: run the stdio JSON-RPC 2.0 MCP server (tools `check`,
+  `fmt`, `list-base`, `show-law`).
+- `build/mcptool`: run the 33 MCP stdio checks (`test/mcp/{requests,responses}.jsonl`
+  and computed graded/refusal rows; part of `make check`).
+- `build/tokcount`: print the offline proxy token table for
+  `docs/token-baseline/` (checked against `docs/TOKEN-BASELINE.md` in
+  `make check`).
 
 ## Rules for a change
 

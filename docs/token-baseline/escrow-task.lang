@@ -1,0 +1,25 @@
+-- The token baseline task (S9 U5, Q-S9-7, docs/TOKEN-BASELINE.md): one
+-- escrow run in 4 steps. The tally and the FROST check are library calls:
+-- runSettle (the domain) tallies the votes, and frostVerify (a base
+-- operation) checks the group signature on the withdraw nonce.
+-- Step 1, deposit: the payer p deposits the receipt r for the payee q.
+deposit : (M : CMon) → (p : Address) → (q : Address) → (r : Receipt M) → (s : St M) → T M (St M)
+deposit M p q r s = runDeposit M p q r s
+
+-- Step 2, vote: the member m votes Release on the claim u. A member that
+-- is not in the constitution or an unknown claim gives tNone.
+vote : (M : CMon) → (m : Address) → (u : ℕ) → (s : St M) → T M (St M)
+vote M m u s = runVote M m u (voteE decRelease) s
+
+-- Step 3, settle: the tally of the votes on the claim u decides it.
+settle : (M : CMon) → (u : ℕ) → (s : St M) → T M (St M)
+settle M u s = runSettle M u s
+
+-- Step 4, withdraw: a takes the amount n only when the group signature
+-- sig on the nonce i verifies under the group key vk.
+withdraw : (M : CMon) → (vk : VKey) → (sig : Sig) → (i : ℕ) → (a : Address) → (n : cmCarrier M) → (s : St M) → T M (St M)
+withdraw M vk sig i a n s = flagIf (frostVerify vk ℕ i sig) (runWithdraw M a n s) (tNone M (St M))
+
+-- The 4 steps in order: each step runs on the state after the step before.
+escrowRun : (M : CMon) → (p : Address) → (q : Address) → (r : Receipt M) → (m : Address) → (vk : VKey) → (sig : Sig) → (n : cmCarrier M) → (s : St M) → T M (St M)
+escrowRun M p q r m vk sig n s = tBind M (St M) (St M) (deposit M p q r s) (λ (s1 : St M) → tBind M (St M) (St M) (vote M m 0 s1) (λ (s2 : St M) → tBind M (St M) (St M) (settle M 0 s2) (withdraw M vk sig 0 q n)))

@@ -1,0 +1,15 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"langc","version":"s9"}}}
+{"jsonrpc":"2.0","id":"p-2","result":{}}
+{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"check","description":"Checks the charter-lang program text in source. The text is the langc check --json lines.","inputSchema":{"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}},{"name":"fmt","description":"Gives the canonical text of the charter-lang program text in source, or the diagnostic as one JSON line.","inputSchema":{"type":"object","properties":{"source":{"type":"string"}},"required":["source"]}},{"name":"list-base","description":"Gives the declarations and constructors of the compiled-in domain/domain.lang as one JSON line: each name with its kind, its slice and its canonical type.","inputSchema":{"type":"object","properties":{}}},{"name":"show-law","description":"Gives the laws of the domain and of the optional program text in source as one JSON line: each name with its origin, its canonical type and its status. name selects one law.","inputSchema":{"type":"object","properties":{"source":{"type":"string"},"name":{"type":"string"}}}}]}}
+{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
+{"jsonrpc":"2.0","id":5,"error":{"code":-32600,"message":"Invalid Request"}}
+{"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found"}}
+{"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"Invalid params"}}
+{"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"Invalid params"}}
+{"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"Invalid params"}}
+{"jsonrpc":"2.0","id":10,"error":{"code":-32602,"message":"Invalid params"}}
+{"jsonrpc":"2.0","id":11,"error":{"code":-32602,"message":"Invalid params"}}
+{"jsonrpc":"2.0","id":12,"result":{"content":[{"type":"text","text":"{\"parsed\":\"1 of 1\",\"typed\":\"1 of 1\",\"laws\":\"0 of 0\"}\u000a"}],"isError":false}}
+{"jsonrpc":"2.0","id":13,"result":{"content":[{"type":"text","text":"x : Bool\u000ax = true\u000a"}],"isError":false}}
+{"jsonrpc":"2.0","id":14,"result":{"content":[{"type":"text","text":"{\"laws\":[{\"name\":\"fmUnitL\",\"origin\":\"domain\",\"type\":\"(A : Type 0) → (ys : FreeMon A) → Eq (FreeMon A) (fmAppend A (fmNil A) ys) ys\",\"status\":\"discharged\"}]}\u000a"}],"isError":false}}
+{"jsonrpc":"2.0","id":15,"result":{"content":[{"type":"text","text":"{\"laws\":[]}\u000a{\"code\":\"USAGE\",\"severity\":\"error\",\"span\":null,\"expected\":null,\"found\":null,\"fix\":null,\"retry\":false,\"message\":\"no law nope in the domain or the source\"}\u000a"}],"isError":true}}

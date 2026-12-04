@@ -13,6 +13,21 @@ for prog in examples/*.lang; do
 done
 echo "examples: $count checked, $fail failed"
 
+# The graded examples (skills/charter-lang): each one except 5-refused.lang
+# gives `ok` with no warning. examples/graded/expect.txt holds the refusal.
+graded=0
+gfail=0
+for prog in examples/graded/*.lang; do
+  [ "$prog" = "examples/graded/5-refused.lang" ] && continue
+  graded=$((graded + 1))
+  if ! out=$(build/langc check "$prog" 2>&1) || [ "$out" != "ok" ]; then
+    echo "FAIL $prog: $out"
+    gfail=$((gfail + 1))
+  fi
+done
+fail=$((fail + gfail))
+echo "graded: $graded checked, $gfail failed"
+
 tmp=${TMPDIR:-/tmp}/langc-gate.$$
 mkdir -p "$tmp"
 awk 'BEGIN { printf "deep : ℕ\ndeep = " } { } END {
@@ -38,6 +53,7 @@ refusals() {
 }
 refusals test/parse parse
 refusals test/check check
+refusals examples/graded graded
 
 # A refl refusal shows both normal forms.
 build/langc check test/check/bad-refl.lang 2>"$tmp/err" >/dev/null || true
@@ -240,9 +256,9 @@ same_dump() {
     cmp -s "$tmp/d1.txt" "$tmp/d2.txt"
 }
 canon=0
-for f in domain/domain.lang examples/*.lang test/check/*.lang test/ir/*.lang test/json/*.lang test/fmt/*.canon; do
+for f in domain/domain.lang examples/*.lang examples/graded/*.lang docs/token-baseline/*.lang test/check/*.lang test/ir/*.lang test/json/*.lang test/fmt/*.canon; do
   case "$f" in
-    test/json/LEX_*.lang | test/json/PARSE_*.lang | test/json/W_NONCANON.lang) continue ;;
+    test/json/LEX_*.lang | test/json/PARSE_*.lang | test/json/W_NONCANON.lang | examples/graded/5-refused.lang) continue ;;
   esac
   canon=$((canon + 1))
   status=0
@@ -453,6 +469,42 @@ while read -r sf sn swords; do
   [ "$got" = "$want" ] || { echo "FAIL entry stream $sf $sn $swords: eval '$want', wasm '$got'"; fail=$((fail + 1)); }
 done < test/eval/stream.txt
 echo "entry streams: $entryrows rows"
+
+# The `langc mcp` rows (S9 U4, Q-S9-3): build/mcptool drives build/langc mcp
+# over pipes and prints its summary line.
+if mcpsum=$(build/mcptool 2>"$tmp/err"); then
+  echo "$mcpsum"
+else
+  echo "FAIL mcptool: $(head -n 1 "$tmp/err")"; fail=$((fail + 1))
+fi
+
+# The token baseline (S9 U5, Q-S9-6, Q-S9-7): docs/token-baseline/escrow-task.lang
+# gives `ok` with no warning; build/tokcount gives the table of docs/TOKEN-BASELINE.md
+# (the rows between the tokcount begin and end marks); and the ratio rounds half up:
+# 201 over 200 tokens is 1.005, rounded half up 1.01 (a truncated ratio gives 1.00).
+tok_bad=""
+if ! tok_check=$(build/langc check docs/token-baseline/escrow-task.lang 2>&1) || [ "$tok_check" != "ok" ]; then
+  tok_bad="$tok_bad check: $(printf '%s\n' "$tok_check" | head -n 1);"
+fi
+tok_doc=$(awk '/^<!-- tokcount end -->$/ { on = 0 } on { print } /^<!-- tokcount begin -->$/ { on = 1 }' docs/TOKEN-BASELINE.md)
+if ! tok_out=$(build/tokcount docs/token-baseline/escrow-task.lang -- docs/token-baseline/escrow_task.py docs/token-baseline/escrow_task.rs 2>&1); then
+  tok_bad="$tok_bad build/tokcount failed: $(printf '%s\n' "$tok_out" | tail -n 1);"
+elif [ -z "$tok_out" ] || [ "$tok_out" != "$tok_doc" ]; then
+  tok_bad="$tok_bad build/tokcount and docs/TOKEN-BASELINE.md differ;"
+fi
+awk 'BEGIN { for (i = 1; i <= 200; i++) printf "%s", (i > 1 ? " a" : "a"); print "" }' >"$tmp/den.txt"
+awk 'BEGIN { for (i = 1; i <= 201; i++) printf "%s", (i > 1 ? " a" : "a"); print "" }' >"$tmp/num.txt"
+if tok_ratio=$(build/tokcount "$tmp/den.txt" -- "$tmp/num.txt" 2>&1); then
+  tok_ratio=$(printf '%s\n' "$tok_ratio" | tail -n 1)
+  [ "$tok_ratio" = "ratio of the tokens (total 2 over total 1): 1.01" ] || tok_bad="$tok_bad ratio: $tok_ratio;"
+else
+  tok_bad="$tok_bad ratio command failed: $(printf '%s\n' "$tok_ratio" | tail -n 1);"
+fi
+if [ -z "$tok_bad" ]; then
+  echo "token baseline: escrow-task ok, counts match, ratio half up"
+else
+  echo "FAIL token baseline:$tok_bad"; fail=$((fail + 1))
+fi
 
 rm -rf "$tmp"
 

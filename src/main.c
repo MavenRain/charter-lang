@@ -10,6 +10,7 @@
 #include "front/front.h"
 #include "front/lower.h"
 #include "front/parser.h"
+#include "mcp.h"
 #include "target.h"
 
 #define ARENA_LIMIT_BYTES ((size_t)1 << 30)
@@ -20,7 +21,8 @@ typedef enum {
   CMD_IR,
   CMD_ABI,
   CMD_BUILD,
-  CMD_FMT
+  CMD_FMT,
+  CMD_MCP
 } Command;
 
 typedef struct {
@@ -33,6 +35,9 @@ typedef struct {
   int runtime;
   int json;
   int words;
+  const char *text; /* `mcp`: the program text in memory, or NULL (read prog_path) */
+  size_t text_len;
+  FILE *out; /* `mcp`: the capture of the tool text, or NULL (stdout) */
 } Options;
 
 static const struct {
@@ -45,6 +50,7 @@ static const struct {
   {"abi", CMD_ABI},
   {"build", CMD_BUILD},
   {"fmt", CMD_FMT},
+  {"mcp", CMD_MCP},
 };
 
 static int usage(FILE *err) {
@@ -55,6 +61,7 @@ static int usage(FILE *err) {
         "       langc abi [--words] PROG\n"
         "       langc build [--words] PROG -o OUT [--runtime]\n"
         "       langc fmt PROG\n"
+        "       langc mcp\n"
         "       langc fhe N\n", err);
   return 2;
 }
@@ -83,14 +90,17 @@ static int parse_build_options(int argc, char **argv, Options *opt, Diag *diag) 
 
 static int parse_options(int argc, char **argv, Options *opt, Diag *diag) {
   memset(opt, 0, sizeof *opt);
-  if (argc < 3 || !find_command(argv[1], &opt->command)) {
+  if (argc < 2 || !find_command(argv[1], &opt->command)) {
     return diag_fail(diag, "USAGE", NULL, "expected a command and a program path");
   }
+  if (opt->command == CMD_MCP) return argc == 2 ? 1 : diag_fail(diag, "USAGE", NULL, "mcp takes no argument");
+  if (argc < 3) return diag_fail(diag, "USAGE", NULL, "expected a command and a program path");
   opt->json = opt->command == CMD_CHECK && strcmp(argv[2], "--json") == 0;
   opt->words = opt->command != CMD_CHECK && opt->command != CMD_FMT && strcmp(argv[2], "--words") == 0;
   if (argc < 3 + opt->words) return diag_fail(diag, "USAGE", NULL, "expected a command and a program path");
   opt->prog_path = argv[2 + opt->json + opt->words];
   switch (opt->command) {
+    case CMD_MCP: /* returned above */
     case CMD_CHECK:
     case CMD_IR:
     case CMD_ABI:
@@ -124,6 +134,27 @@ static int read_source(Arena *arena, const char *path, char **out, size_t *len, 
   return 1;
 }
 
+/* The program text: the bytes of an `mcp` tool call (opt->text), else the
+   file prog_path. */
+static int load_source(const Options *opt, Arena *arena, const char **out, size_t *len, Diag *diag) {
+  char *buf = NULL;
+  if (opt->text == NULL) {
+    int ok = read_source(arena, opt->prog_path, &buf, len, diag);
+    *out = buf;
+    return ok;
+  }
+  *out = opt->text;
+  *len = opt->text_len;
+  return opt->text_len <= SOURCE_MAX_BYTES
+           ? 1
+           : diag_fail(diag, "IO_SIZE", NULL, "%s is larger than %zu bytes", opt->prog_path, SOURCE_MAX_BYTES);
+}
+
+/* The output of a command: stdout, or the capture of an `mcp` tool. */
+static FILE *out_of(const Options *opt) {
+  return opt->out != NULL ? opt->out : stdout;
+}
+
 /* Lowers the entries, then runs the ir, abi or build command. */
 static int run_target(const Options *opt, Machine *machine, Diag *diag) {
   IrProgram prog;
@@ -142,6 +173,7 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
     case CMD_EVAL:
     case CMD_BUILD:
     case CMD_FMT:
+    case CMD_MCP:
       break;
   }
   out = fopen(opt->out_path, "wb");
@@ -166,6 +198,7 @@ static int run(const Options *opt, Arena *arena, Diag *diag) {
     case CMD_ABI:
     case CMD_BUILD:
     case CMD_FMT: /* run_fmt does fmt */
+    case CMD_MCP: /* mcp_serve does mcp */
       break;
   }
   return run_target(opt, &machine, diag);
@@ -288,7 +321,7 @@ static void print_progress(const Front *front, const Machine *machine, int parse
    warning (at most one), then `ok` (text) or the progress line (JSON). A
    warning does not change the exit code. */
 static int run_check(const Options *opt, Arena *arena, Diag *diag) {
-  char *text = NULL;
+  const char *text = NULL;
   size_t len = 0;
   Front front;
   Machine machine;
@@ -296,7 +329,7 @@ static int run_check(const Options *opt, Arena *arena, Diag *diag) {
   memset(&front, 0, sizeof front);
   memset(&machine, 0, sizeof machine);
   diag_init(&warn);
-  int loaded = read_source(arena, opt->prog_path, &text, &len, diag);
+  int loaded = load_source(opt, arena, &text, &len, diag);
   int parsed = loaded && front_load(arena, opt->prog_path, text, len, &front, diag);
   int typed = parsed && check_program(arena, &front.decls, &machine, diag);
   if (parsed && !typed && machine.decl_failed) {
@@ -304,9 +337,9 @@ static int run_check(const Options *opt, Arena *arena, Diag *diag) {
   }
   if (parsed) noncanon(arena, opt->prog_path, text, len, &front, &warn);
   if (opt->json) {
-    if (diag->set) diag_print_json(diag, stdout);
-    if (warn.set) diag_print_json(&warn, stdout);
-    print_progress(&front, &machine, parsed, typed, stdout);
+    if (diag->set) diag_print_json(diag, out_of(opt));
+    if (warn.set) diag_print_json(&warn, out_of(opt));
+    print_progress(&front, &machine, parsed, typed, out_of(opt));
   } else {
     if (diag->set) diag_print(diag, stderr);
     if (warn.set) diag_print(&warn, stderr);
@@ -318,9 +351,9 @@ static int run_check(const Options *opt, Arena *arena, Diag *diag) {
 /* Lexes and parses the program only (no domain, no check), then prints the
    canonical text. */
 static int run_fmt(const Options *opt, Arena *arena, Diag *diag) {
-  char *text = NULL;
+  const char *text = NULL;
   size_t len = 0;
-  if (!read_source(arena, opt->prog_path, &text, &len, diag)) return 2;
+  if (!load_source(opt, arena, &text, &len, diag)) return 2;
   TokenList toks;
   DeclList decls = {NULL, 0, 0};
   if (!lex_source(arena, opt->prog_path, text, len, &toks, diag)) return 1;
@@ -330,8 +363,8 @@ static int run_fmt(const Options *opt, Arena *arena, Diag *diag) {
   if (!fmt_program(&out, decls.items, decls.count, &toks)) {
     return diag_fail(diag, "OOM", NULL, "no memory for the canonical text of %s", opt->prog_path) + 2;
   }
-  size_t written = out.len == 0 ? 0 : fwrite(out.data, 1, out.len, stdout);
-  if (written != out.len || fflush(stdout) != 0) return diag_fail(diag, "IO", NULL, "cannot write the canonical text") + 2;
+  size_t written = out.len == 0 ? 0 : fwrite(out.data, 1, out.len, out_of(opt));
+  if (written != out.len || fflush(out_of(opt)) != 0) return diag_fail(diag, "IO", NULL, "cannot write the canonical text") + 2;
   return 0;
 }
 
@@ -353,6 +386,143 @@ static int run_fhe(int argc, char **argv) {
   return fflush(stdout) == 0 ? 0 : 2;
 }
 
+/* The kind word of a declaration (`list-base`, `show-law`). */
+static const char *decl_kind_word(DeclKind kind) {
+  switch (kind) {
+    case DECL_DEF:
+      return "def";
+    case DECL_AXIOM:
+      return "postulate";
+    case DECL_FAMILY:
+      return "data";
+  }
+  return "def";
+}
+
+/* The canonical type of D on one line as a JSON string: the type term, or
+   for a data type the head line `data N params : Type where`. */
+static void put_decl_type(Arena *arena, const Decl *d, FILE *out) {
+  FmtText text;
+  fmt_text_init(&text, arena);
+  if (d->type != NULL) fmt_term_text(&text, d->type);
+  else fmt_decl(&text, d);
+  const char *nl = text.oom || text.len == 0 ? NULL : memchr(text.data, '\n', text.len);
+  size_t len = text.oom ? 0 : nl != NULL ? (size_t)(nl - text.data) : text.len;
+  mcp_put_json_bytes(text.data, len, out);
+}
+
+/* The `list-base` tool of `langc mcp` (Q-S9-4 (a), D461): one JSON line,
+   each declaration of the compiled-in domain/domain.lang with its kind,
+   its slice (its span in domain/domain.lang) and its canonical type, and
+   for a data type each constructor with the slice of its line. */
+static int list_base(Arena *arena, FILE *out, Diag *diag) {
+  Front front;
+  memset(&front, 0, sizeof front);
+  if (!front_load(arena, "<domain>", "", 0, &front, diag)) return 1;
+  fputs("{\"base\":[", out);
+  for (size_t i = 0; i < front.domain_count; i++) {
+    const Decl *d = &front.decls.items[i];
+    fputs(i == 0 ? "{\"name\":" : ",{\"name\":", out);
+    mcp_put_json_str(d->name, out);
+    fputs(",\"kind\":", out);
+    mcp_put_json_str(decl_kind_word(d->kind), out);
+    fprintf(out, ",\"slice\":\"domain/domain.lang:%d:%d-%d:%d\",\"type\":", d->line, d->col, d->end_line, d->end_col);
+    put_decl_type(arena, d, out);
+    if (d->kind == DECL_FAMILY) {
+      fputs(",\"ctors\":[", out);
+      for (size_t c = 0; c < d->ctor_count; c++) {
+        fputs(c == 0 ? "{\"name\":" : ",{\"name\":", out);
+        mcp_put_json_str(d->ctors[c].name, out);
+        fprintf(out, ",\"slice\":\"domain/domain.lang:%d:%d\"}", d->ctors[c].line, d->ctors[c].col);
+      }
+      fputc(']', out);
+    }
+    fputc('}', out);
+  }
+  fputs("]}\n", out);
+  return 0;
+}
+
+/* The `show-law` tool of `langc mcp` (Q-S9-4 (a), D461): the laws
+   (count_laws: the defs with a law type) of the domain and of the optional
+   program TEXT, each with its name, its origin, its canonical type and its
+   status (discharged: the check accepts it; open: the check stops before
+   it), as one JSON line after the check diagnostic, if any. NAME selects
+   the laws of that name. A program that does not parse, or a NAME with no
+   law, gives the diagnostic line and isError true. */
+static int show_law(Arena *arena, const char *text, size_t len, const char *name, FILE *out, Diag *diag) {
+  Front front;
+  Machine machine;
+  Diag miss;
+  size_t shown = 0;
+  memset(&front, 0, sizeof front);
+  memset(&machine, 0, sizeof machine);
+  diag_init(&miss);
+  int sized = text == NULL || len <= SOURCE_MAX_BYTES ||
+              diag_fail(diag, "IO_SIZE", NULL, "source is larger than %zu bytes", SOURCE_MAX_BYTES);
+  if (!sized || !front_load(arena, "source", text != NULL ? text : "", text != NULL ? len : 0, &front, diag)) {
+    diag_print_json(diag, out);
+    return 1;
+  }
+  int typed = check_program(arena, &front.decls, &machine, diag);
+  if (!typed && machine.decl_failed) diag_default_span(diag, decl_span("source", &front.decls.items[machine.checked]));
+  if (diag->set) diag_print_json(diag, out);
+  fputs("{\"laws\":[", out);
+  for (size_t i = 0; i < front.decls.count; i++) {
+    const Decl *d = &front.decls.items[i];
+    if (count_laws(front.decls.items, i, i + 1) == 1 && (name == NULL || strcmp(name, d->name) == 0)) {
+      fputs(shown == 0 ? "{\"name\":" : ",{\"name\":", out);
+      mcp_put_json_str(d->name, out);
+      fputs(d->origin == ORIGIN_DOMAIN ? ",\"origin\":\"domain\",\"type\":" : ",\"origin\":\"source\",\"type\":", out);
+      put_decl_type(arena, d, out);
+      fputs(typed || i < machine.checked ? ",\"status\":\"discharged\"}" : ",\"status\":\"open\"}", out);
+      shown++;
+    }
+  }
+  fputs("]}\n", out);
+  if (name == NULL || shown > 0) return 0;
+  diag_fail(&miss, "USAGE", NULL, "no law %s in the domain or the source", name);
+  diag_print_json(&miss, out);
+  return 1;
+}
+
+/* The tools of `langc mcp` (Q-S9-4 (a)): TOOL on the LEN bytes of the
+   program TEXT, the tool text on OUT. Returns 0, or 1 for isError true. */
+static int mcp_tool(McpTool tool, const char *text, size_t len, const char *name, FILE *out) {
+  Options opt;
+  Diag diag;
+  Arena arena;
+  int status = 0;
+  memset(&opt, 0, sizeof opt);
+  opt.json = 1;
+  opt.prog_path = "source";
+  opt.text = text;
+  opt.text_len = len;
+  opt.out = out;
+  diag_init(&diag);
+  arena_init(&arena, ARENA_LIMIT_BYTES);
+  switch (tool) {
+    case MCP_TOOL_CHECK:
+      opt.command = CMD_CHECK;
+      status = run_check(&opt, &arena, &diag);
+      break;
+    case MCP_TOOL_FMT:
+      opt.command = CMD_FMT;
+      status = run_fmt(&opt, &arena, &diag);
+      if (status != 0 && diag.set) diag_print_json(&diag, out);
+      break;
+    case MCP_TOOL_LIST_BASE:
+      status = list_base(&arena, out, &diag);
+      if (status != 0 && diag.set) diag_print_json(&diag, out);
+      break;
+    case MCP_TOOL_SHOW_LAW:
+      status = show_law(&arena, text, len, name, out, &diag);
+      break;
+  }
+  arena_release(&arena);
+  return status != 0;
+}
+
 int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "fhe") == 0) return run_fhe(argc, argv);
   Diag diag;
@@ -362,6 +532,7 @@ int main(int argc, char **argv) {
     diag_print(&diag, stderr);
     return usage(stderr);
   }
+  if (opt.command == CMD_MCP) return mcp_serve(mcp_tool, stdin, stdout);
   Arena arena;
   arena_init(&arena, ARENA_LIMIT_BYTES);
   int status = opt.command == CMD_FMT     ? run_fmt(&opt, &arena, &diag)

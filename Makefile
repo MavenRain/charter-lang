@@ -9,14 +9,16 @@ CLANG_FLAGS = -std=c99 -Wall -Wextra -Wswitch-enum -Werror -fsyntax-only -Isrc
 CC_O2 = -O2 -ffp-contract=off -fno-builtin-sin -fno-builtin-cos
 FRONT = src/front/base.c src/front/lexer.c src/front/parser.c src/front/fmt.c src/front/front.c src/front/eval.c src/front/check.c src/front/lower.c src/front/poseidon2.c src/front/sha512.c src/front/ed25519.c src/front/tfhe.c src/front/fhe.c src/front/tshare.c src/front/squash.c
 TARGET = src/wasm.c
-SRC = src/main.c $(FRONT) $(TARGET)
+SRC = src/main.c src/mcp.c $(FRONT) $(TARGET)
 FRONT_TOOL = test/fronttool.c $(filter-out src/front/front.c src/front/lower.c,$(FRONT))
-CHECK_TOOL = test/checktool.c $(FRONT) src/front/tdec.c src/front/tkeygen.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c $(TARGET) build/domain.c
+CHECK_TOOL = test/checktool.c src/mcp.c $(FRONT) src/front/tdec.c src/front/tkeygen.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c $(TARGET) build/domain.c
 SQUASH_TOOL = test/squashtool.c src/front/squash.c src/front/tdec.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c
 MPC_TOOL = test/mpctool.c src/front/tkeygen.c src/front/squash.c src/front/tdec.c src/front/fhe.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c src/front/ed25519.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c
 ZK_TOOL = test/zktool.c src/front/zk.c src/front/zkread.c src/front/squash.c src/front/tdec.c src/front/tfhe.c src/front/tshare.c src/front/sha512.c src/front/poseidon2.c src/front/tkeygen.c src/front/fhe.c
 LIG_TOOL = test/ligtool.c src/front/fr.c src/front/ntt.c src/front/merkle.c src/front/lig.c src/front/ed25519.c $(filter-out test/zktool.c,$(ZK_TOOL))
 LIG_ZK = $(ZK_TOOL) src/front/fr.c src/front/ntt.c src/front/merkle.c src/front/lig.c
+MCP_TOOL = test/mcptool.c src/mcp.c src/front/base.c
+TOKCOUNT = test/tokcount.c
 MPC_MAL_TOOL = test/mpcmaltool.c src/front/mpczk.c src/front/mpctrans.c src/front/mpcbcast.c src/front/mpcfault.c src/front/ed25519.c $(filter-out test/zktool.c,$(LIG_ZK))
 HEADERS = $(wildcard src/*.h src/front/*.h)
 
@@ -34,6 +36,16 @@ build/langc: $(SRC) $(HEADERS) build/domain.c
 build/fronttool: $(FRONT_TOOL) $(HEADERS)
 	mkdir -p build
 	$(TCC) $(CFLAGS) -o build/fronttool $(FRONT_TOOL)
+
+# The `langc mcp` test tool (S9 U4, Q-S9-3): it drives build/langc mcp over pipes.
+build/mcptool: $(MCP_TOOL) $(HEADERS)
+	mkdir -p build
+	$(TCC) $(CFLAGS) -o build/mcptool $(MCP_TOOL)
+
+# The token baseline tool (S9 U5, Q-S9-6): it gives the table of docs/TOKEN-BASELINE.md.
+build/tokcount: $(TOKCOUNT)
+	mkdir -p build
+	$(TCC) $(CFLAGS) -o build/tokcount $(TOKCOUNT)
 
 build/checktool: $(CHECK_TOOL) src/main.c $(HEADERS)
 	$(TCC) $(CFLAGS) -o build/checktool $(CHECK_TOOL)
@@ -75,6 +87,8 @@ check-clang: build/domain.c
 	$(CC) $(CLANG_FLAGS) $(LIG_TOOL)
 	$(CC) $(CLANG_FLAGS) -DZK_LIG $(LIG_ZK)
 	$(CC) $(CLANG_FLAGS) $(MPC_MAL_TOOL)
+	$(CC) $(CLANG_FLAGS) $(MCP_TOOL)
+	$(CC) $(CLANG_FLAGS) $(TOKCOUNT)
 
 # The client Wasm module (S7 U7, D152): the words source of the zktool client rows.
 build/tfhe-client.wasm: build/checktool
@@ -88,7 +102,7 @@ build/lig-kernel.wasm: build/checktool
 build/charter-node.wasm: build/checktool
 	build/checktool --node build/charter-node.wasm
 
-check: build/langc build/fronttool build/checktool build/zktool build/ligtool build/tfhe-client.wasm build/lig-kernel.wasm build/charter-node.wasm check-clang
+check: build/langc build/fronttool build/checktool build/zktool build/ligtool build/mcptool build/tokcount build/tfhe-client.wasm build/lig-kernel.wasm build/charter-node.wasm check-clang
 	sh test/gate.sh
 	sh test/review.sh
 	build/fronttool

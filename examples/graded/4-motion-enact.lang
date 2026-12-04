@@ -1,0 +1,15 @@
+-- Graded example 4 (the full task): a member moves a new constitution k2,
+-- then motion j is enacted. A law of the domain (tUnitL) proves that a
+-- step after tRet is the step itself.
+motionEnact : (M : CMon) → (m : Address) → (k2 : Kappa) → (j : ℕ) → (s : St M) → T M (St M)
+motionEnact M m k2 j s = tBind M (St M) (St M) (runMotion M m k2 s) (runEnact M j)
+
+motionEnactOps : (M : CMon) → (m : Address) → (k2 : Kappa) → (j : ℕ) → FreeMon (Op M)
+motionEnactOps M m k2 j = fmCons (Op M) (opMotion M m k2) (fmCons (Op M) (opEnact M j) (fmNil (Op M)))
+
+enactAfterRet : (M : CMon) → (j : ℕ) → (s : St M) → Eq (T M (St M)) (tBind M (St M) (St M) (tRet M (St M) s) (runEnact M j)) (runEnact M j s)
+enactAfterRet M j s = tUnitL M (St M) (St M) s (runEnact M j)
+
+-- The new constitution must be well formed, else runMotion stops.
+motionIfWellFormed : (M : CMon) → (m : Address) → (k2 : Kappa) → (s : St M) → T M (St M)
+motionIfWellFormed M m k2 s = flagIf (kappaWellFormed k2) (runMotion M m k2 s) (tNone M (St M))

@@ -7,9 +7,9 @@ withdrawals as vouchers, and a constitution that amends itself. The host
 is TinyCC. The planned targets are Wasm (client, member node and public
 verifier), a ZK circuit IR and an FHE circuit IR.
 
-## Status (S8b)
+## Status (S9)
 
-S1, S2a, S2b, S2c, S2d, S3, S4, S5, S6a, S6b, S7, S8 and S8b are built. The front end has the leaf-lang surface. `langc fmt`
+S1, S2a, S2b, S2c, S2d, S3, S4, S5, S6a, S6b, S7, S8, S8b and S9 are built. The front end has the leaf-lang surface. `langc fmt`
 prints the one canonical form, and `langc check --json` gives a JSON
 diagnostic with a fix hint and the counts parsed, typed and laws (the law
 definitions that type-check, as `k of m`). Rule R1 is enforced: a domain
@@ -150,6 +150,29 @@ and `wasm-validate` passed 3/3 unchanged (`0e867d23`, `b6e08269`, `7ddead25`).
 O10 is CLOSED 2026-12-03 (USER ruling D450) for the S8b scope only, subject
 to the explicit Non-Claims in `docs/MPC-SECURITY.md` Section 5 (items 1..7).
 
+S9 adds the agent-adoption deliverables (DONE 2026-12-04, U1..U6): U1 re-gated
+the S8b commit `63f415d8` (tree `86183480`) PASS across `make check-clang`,
+`make check`, `make check-mpc-mal` (1052 checks, 0 FAIL), and `make check-mpc`.
+U2..U5 add five graded examples (`examples/graded/1-deposit-settle.lang`
+through `4-motion-enact.lang`, `5-refused.lang`, and `expect.txt`), the agent
+skill (`skills/charter-lang/SKILL.md` and `grammar-card.md`), the stdio
+JSON-RPC 2.0 MCP server `langc mcp` (`src/mcp.{h,c}`, `src/main.c`, tools
+`check`, `fmt`, `list-base`, and `show-law` over in-memory `source`), the
+C MCP test harness (`test/mcptool.c`, `test/mcp/{requests,responses}.jsonl`,
+`mcp: 33 checked (15 golden, 13 computed, 1 list-base, 4 show-law)`), and the
+offline proxy token baseline (`test/tokcount.c`, `docs/TOKEN-BASELINE.md`,
+`docs/token-baseline/{escrow-task.lang,escrow_task.py,escrow_task.rs}`: 642
+tokens in charter-lang vs 733 Python + 967 Rust = 1700 combined, ratio 2.65
+half up). Mutation testing killed 11 of 11 mutants across U2 (2), U4 (5), and
+U5 (4). U4 A/B (D464) was USER-accepted, and at the U6 close gate (D469, 4 GiB
+watcher): `make check-clang` passed with 0 warnings across all 11 targets,
+same-session ruling (d) close A/B `make check` passed 4/4 (A 78 lines, B 72
+lines; a1 545.69 / b1 570.82 s, -4.40%; a2 493.28 / b2 625.76 s, -21.17%; mean
+-13.17% real / -6.11% user; pbs 80.5..98.0 ms < 138 ms; peak
+457216..494352 KiB < 4 GiB), and `wasm-validate` passed 3/3 unchanged
+(`0e867d23`, `b6e08269`, `7ddead25`). O7 is CLOSED 2026-12-04 per Q-S9-6 (a);
+O6 remains OPEN; S8 items 5c3 and 5e remain carried to S10 (Q-S9-8).
+
 ## When to reach for charter-lang
 
 | Task | charter-lang? |
@@ -162,6 +185,9 @@ to the explicit Non-Claims in `docs/MPC-SECURITY.md` Section 5 (items 1..7).
 | make the epoch keys at enact | yes (S6b semi-honest; S8b malicious-secure layer, O10 CLOSED for S8b scope) |
 | prove membership and ballot well-formedness in a circuit | yes (S7) |
 | verify a transcript as a member node or as a public verifier | yes (S8) |
+| write a charter-lang program from graded examples and an agent skill | yes (S9, `skills/charter-lang/SKILL.md` and `examples/graded/`) |
+| check, format, list base declarations, or inspect laws from an MCP client through `langc mcp` | yes (S9, tools `check`, `fmt`, `list-base`, `show-law`) |
+| compare token counts for one escrow task against Python and Rust | yes (S9, `docs/TOKEN-BASELINE.md`) |
 | an on-chain escrow on EVM | no: use escrow-lang |
 | general-purpose code, strings, clocks, payment on a rail | no: excluded (`docs/PLAN.md` 3.3) |
 
@@ -181,15 +207,26 @@ encoding and refusal code are documented in `src/wasm_kernel.h`.
 - `docs/MPC-SECURITY.md`: threat model, simulation sketch, 1-to-1
   attack-to-gate-row matrix, and explicit Non-Claims for the S8b
   malicious-security MPC protocol.
+- `docs/TOKEN-BASELINE.md` and `docs/token-baseline/`: offline proxy token
+  counts comparing `escrow-task.lang` with `escrow_task.py` and
+  `escrow_task.rs` (O7).
+- `skills/charter-lang/`: `SKILL.md` and `grammar-card.md` for agents
+  writing charter-lang programs.
+- `examples/graded/`: four valid graded examples (`1-deposit-settle.lang` to
+  `4-motion-enact.lang`) and one refused example (`5-refused.lang`,
+  `expect.txt`).
 - `AGENTS.md`: how an agent uses this repository.
 - `SPEC.md`, `formers/`, `probe/`, `docs/STATUS.md`, `docs/VALIDATION.md`,
   `docs/host/README.md`: the kit files. The slices fill them.
 
 ## Build
 
-`make check` builds `build/langc` with tcc and runs the gate. The gate
-needs node, wasm-validate, wasm-objdump and wasm-interp.
-`make check-clang` compiles the same sources (all 9 targets) with clang and
+`make check` builds `build/langc` with tcc and runs the gate (including
+`build/mcptool` for the `mcp:` checks and `build/tokcount` for the
+`token baseline:` check). `build/langc mcp` runs the stdio JSON-RPC 2.0 MCP
+server (`check`, `fmt`, `list-base`, `show-law`). The gate needs node,
+wasm-validate, wasm-objdump and wasm-interp.
+`make check-clang` compiles the same sources (all 11 targets) with clang and
 the repo flags. `make check-squash` builds `build/squashtool` with `cc -O2`
 and runs the full squash PBS rows and the tdec squash rows. It makes one
 squash BSK (812 MB) and takes about 104 s on a quiet machine. It is not

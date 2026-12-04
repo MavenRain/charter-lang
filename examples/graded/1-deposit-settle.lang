@@ -1,0 +1,12 @@
+-- Graded example 1 (easy): deposit a receipt, then settle claim 0. Each
+-- step gives a T M (St M): tNone is a stop, and tBind runs the next step
+-- on the new state.
+depositSettle : (M : CMon) → (p : Address) → (q : Address) → (r : Receipt M) → (s : St M) → T M (St M)
+depositSettle M p q r s = tBind M (St M) (St M) (runDeposit M p q r s) (runSettle M 0)
+
+-- The same two steps as a transcript of ops: tSem runs opStep on each op.
+depositSettleOps : (M : CMon) → (p : Address) → (q : Address) → (r : Receipt M) → FreeMon (Op M)
+depositSettleOps M p q r = fmCons (Op M) (opDeposit M p q r) (fmCons (Op M) (opSettle M 0) (fmNil (Op M)))
+
+runOps : (M : CMon) → (w : FreeMon (Op M)) → (s : St M) → T M (St M)
+runOps M w s = tSem M (Op M) (St M) (opStep M) w s

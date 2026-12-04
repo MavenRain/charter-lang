@@ -1,0 +1,4 @@
+-- Graded example 5 (refused): `pair` is a kit name that S1 removed.
+-- check gives NAME_UNKNOWN, and the fix is `pack`.
+deal : ℕ × Bool
+deal = pair 3 true
