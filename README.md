@@ -7,9 +7,9 @@ withdrawals as vouchers, and a constitution that amends itself. The host
 is TinyCC. The planned targets are Wasm (client, member node and public
 verifier), a ZK circuit IR and an FHE circuit IR.
 
-## Status (S9)
+## Status (S10)
 
-S1, S2a, S2b, S2c, S2d, S3, S4, S5, S6a, S6b, S7, S8, S8b and S9 are built. The front end has the leaf-lang surface. `langc fmt`
+S1, S2a, S2b, S2c, S2d, S3, S4, S5, S6a, S6b, S7, S8, S8b, S9 and S10 are built; S10 closed the plan (plan CLOSED). The front end has the leaf-lang surface. `langc fmt`
 prints the one canonical form, and `langc check --json` gives a JSON
 diagnostic with a fix hint and the counts parsed, typed and laws (the law
 definitions that type-check, as `k of m`). Rule R1 is enforced: a domain
@@ -126,8 +126,8 @@ S7 adds the ZK circuit IR and native C Ligero prover (`src/front/zk.c`,
 S8 adds the Wasm Ligero verifier `build/lig-kernel.wasm`, the member node and
 public verifier module `build/charter-node.wasm`, recorded transcript tests
 (`test/nodetr.h`), and `make check-node` (DONE 2026-12-02; carried: 5c3 other
-4 FHE stages in `charter-node.wasm`, 5e long transcripts in `make check-node`
-to S10).
+4 FHE stages in `charter-node.wasm`, 5e long transcripts in `make check-node`,
+both post-S10 limits per Q-S10-1 and Q-S10-2).
 
 S8b adds the protocol-level malicious-security layer over the S6b MPC
 (n 5, t 2; DONE 2026-12-03, USER ruling; historical S6b rows remain labeled
@@ -171,7 +171,33 @@ lines; a1 545.69 / b1 570.82 s, -4.40%; a2 493.28 / b2 625.76 s, -21.17%; mean
 -13.17% real / -6.11% user; pbs 80.5..98.0 ms < 138 ms; peak
 457216..494352 KiB < 4 GiB), and `wasm-validate` passed 3/3 unchanged
 (`0e867d23`, `b6e08269`, `7ddead25`). O7 is CLOSED 2026-12-04 per Q-S9-6 (a);
-O6 remains OPEN; S8 items 5c3 and 5e remain carried to S10 (Q-S9-8).
+at S9, O6 remained OPEN and S8 items 5c3 and 5e were carried to S10
+(Q-S9-8).
+
+S10 closes the plan (DONE 2026-12-05, U1..U4). S10 changes no C, Wasm or
+gate code, so it has no mutant loop and no ruling (d) A/B. U1 re-gated the
+S9 commit `6cbe5ed9` (tree `35761611`) PASS: `make check-clang` (11
+targets, 0 stderr) and `sh test/gate.sh` (`gate: 0 failures`, 66.20 s,
+peak 243984 KiB). U2 wrote `docs/STATUS.md` and the `## S0` to `## S8`
+sections of `docs/VALIDATION.md`. U3 ran the final gate on the full matrix
+(Q-S10-6 (a), 4 GiB watcher; 9 serial steps, each EXIT 0, 0 FAIL):
+`make check-clang` (11 targets), `make check` (78 lines, pbs 74.1 ms <
+138 ms), `make check-squash`, `make check-mpc-mal` (1052 checks),
+`make check-mpc`, `make check-node` (7 sets, 253 rows `wasm = native`,
+1 skip in `pke`, peak 2850688 KiB), `make check-lig` (1115 rows: 762
+accept, 347 refuse, 6 no row; peak 2841696 KiB), and `wasm-validate` 3/3
+unchanged (`0e867d23`, `b6e08269`, `7ddead25`). U4 wrote the close docs
+and `docs/VALIDATION.md` `## S10`. The plan is CLOSED. The post-S10 limits
+(Q-S10-1 to Q-S10-4):
+- 5c3: the other 4 FHE stages in `charter-node.wasm` (theta, amd, credit,
+  withdraw) are not built.
+- 5e: long transcripts in `make check-node` are not added (records: S8 U3
+  D301 and the S10 U3 gate).
+- O6: OPEN, a post-S10 design limit. A change of FHE scheme or proof
+  system is not an `enact`, and there is no proof that `sem` does not
+  change.
+- Invariant I and Conservation: the general proofs are OPEN. The law
+  points in `examples/escrow.lang` are the checked evidence.
 
 ## When to reach for charter-lang
 

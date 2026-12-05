@@ -11,7 +11,7 @@ first when writing or editing programs, starting from `examples/graded/`.
 An MCP client starts `build/langc mcp` on stdio (tools `check`, `fmt`,
 `list-base`, `show-law`).
 
-## Status (S9)
+## Status (S10)
 
 Built: the tcc-wasm kit pipeline (parse, check, IR, Wasm, differential);
 the leaf-lang surface; `langc fmt` with one canonical form per operation;
@@ -79,8 +79,8 @@ shares, and MPC openings; `build/tfhe-client.wasm`; `make check-lig`
 S8: the Wasm Ligero verifier `build/lig-kernel.wasm` and member node / public
 verifier `build/charter-node.wasm`; recorded transcript tests in
 `test/nodetr.h`; `make check-node` (DONE 2026-12-02; carried: 5c3 other 4 FHE
-stages in `charter-node.wasm`, 5e long transcripts in `make check-node` to
-S10).
+stages in `charter-node.wasm`, 5e long transcripts in `make check-node`, both
+post-S10 limits per Q-S10-1 and Q-S10-2).
 S8b: protocol-level malicious-security layer over the S6b MPC (DONE
 2026-12-03, USER ruling; historical S6b rows remain semi-honest): RFC 8032
 Ed25519 signer (`src/front/ed25519.{h,c}`), authenticated simulated transport
@@ -111,17 +111,33 @@ close gate + ruling (d) close A/B (D469): `check-clang` 0 warnings (11
 targets), A/B `make check` 4/4 EXIT 0 (A 78 lines, B 72 lines; a1 545.69 / b1
 570.82 s, -4.40%; a2 493.28 / b2 625.76 s, -21.17%; pbs 80.5..98.0 ms < 138
 ms; peak <= 494352 KiB < 4 GiB), `wasm-validate` 3/3 unchanged. O7 CLOSED
-2026-12-04 per Q-S9-6 (a); O6 stays OPEN; 5c3 and 5e stay carried to S10
-(Q-S9-8).
+2026-12-04 per Q-S9-6 (a); at S9, O6 stayed OPEN and 5c3 and 5e were carried
+to S10 (Q-S9-8).
+S10: close (DONE 2026-12-05, U1..U4; docs only, no C, Wasm or gate code
+change). U1 re-gate of S9 commit `6cbe5ed9` / tree `35761611` PASS
+(`check-clang` 11 targets, `sh test/gate.sh` `gate: 0 failures`); U2
+`docs/STATUS.md` and `docs/VALIDATION.md` `## S0` to `## S8`; U3 final gate
+on the full matrix (Q-S10-6 (a), 4 GiB watcher): 9 serial steps EXIT 0,
+0 FAIL (`check-clang` 11 targets, `check` 78 lines pbs 74.1 ms,
+`check-squash`, `check-mpc-mal` 1052 checks, `check-mpc`, `check-node` 7
+sets peak 2850688 KiB, `check-lig` 1115 rows peak 2841696 KiB,
+`wasm-validate` 3/3 unchanged); U4 close docs and `docs/VALIDATION.md`
+`## S10`. The plan is CLOSED (no later slice in `docs/PLAN.md` section 9).
 
 Planned or out of scope (`docs/PLAN.md` sections 7, 9, 10 and
 `docs/MPC-SECURITY.md` Section 5). Do not cite these as built:
 - the S8b Non-Claims in `docs/MPC-SECURITY.md` Section 5 (real OS network,
   side-channel hardening, per-coefficient full-ceremony Ligero, mechanized
   proof, FROST DKG, honest-entropy proof / GOD coin toss).
-- carried S8 items: 5c3 (the other 4 FHE stages in `charter-node.wasm`) and
-  5e (long transcripts in `make check-node`, carried to S10).
-- the general proofs of Invariant I and Conservation (open).
+- post-S10 limits (Q-S10-1 to Q-S10-4):
+  - 5c3: the other 4 FHE stages in `charter-node.wasm` (Q-S10-1).
+  - 5e: long transcripts in `make check-node` (Q-S10-2; records: S8 U3
+    D301 and the S10 U3 gate).
+  - O6: OPEN, a post-S10 design limit (Q-S10-3). A change of FHE scheme or
+    proof system is outside `enact`, and there is no proof that `sem` does
+    not change (L636).
+  - the general proofs of Invariant I and Conservation: OPEN (Q-S10-4). The
+    law points in `examples/escrow.lang` are the checked evidence.
 
 ## Commands that work now
 
